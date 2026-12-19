@@ -1,0 +1,1092 @@
+# ONE FILE: this workflow creates the whole mod project and builds it.
+# Put it at  .github/workflows/build.yml  -> every push builds the jar automatically.
+# Get the jar: Actions tab -> latest run -> "pvpmod-jar" at the bottom.
+
+name: build
+on: [push, workflow_dispatch]
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/setup-java@v5
+        with:
+          java-version: '25'
+          distribution: 'microsoft'
+
+      - uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: 9.8.2
+
+      - name: Create the project files
+        run: |
+          mkdir -p src/main/java/com/pvpmod src/main/resources
+          cat > settings.gradle <<'EOF_SETTINGS'
+          pluginManagement {
+              repositories {
+                  maven {
+                      name = 'Fabric'
+                      url = 'https://maven.fabricmc.net/'
+                  }
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+
+          rootProject.name = 'pvpmod'
+          EOF_SETTINGS
+          cat > gradle.properties <<'EOF_PROPS'
+          org.gradle.jvmargs=-Xmx1G
+          org.gradle.parallel=true
+          org.gradle.configuration-cache=true
+
+          minecraft_version=26.1.2
+          loader_version=0.20.1
+          loom_version=1.19-SNAPSHOT
+
+          version=1.0.0
+          group=com.pvpmod
+
+          fabric_api_version=0.155.4+26.1.2
+          EOF_PROPS
+          cat > build.gradle <<'EOF_BUILD'
+          plugins {
+              id 'net.fabricmc.fabric-loom' version "${loom_version}"
+          }
+
+          loom {
+              mods {
+                  "pvpmod" {
+                      sourceSet sourceSets.main
+                  }
+              }
+          }
+
+          dependencies {
+              minecraft "com.mojang:minecraft:${project.minecraft_version}"
+              implementation "net.fabricmc:fabric-loader:${project.loader_version}"
+              implementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}"
+          }
+
+          processResources {
+              def version = project.version
+              inputs.property "version", version
+
+              filesMatching("fabric.mod.json") {
+                  expand "version": version
+              }
+          }
+
+          tasks.withType(JavaCompile).configureEach {
+              it.options.release = 25
+          }
+
+          java {
+              sourceCompatibility = JavaVersion.VERSION_25
+              targetCompatibility = JavaVersion.VERSION_25
+          }
+          EOF_BUILD
+          cat > src/main/resources/fabric.mod.json <<'EOF_MODJSON'
+          {
+            "schemaVersion": 1,
+            "id": "pvpmod",
+            "version": "${version}",
+            "name": "PvP Mod",
+            "description": "Duels, kits, arenas, ELO and tiers for a PvP server.",
+            "authors": ["Me"],
+            "license": "CC0-1.0",
+            "environment": "*",
+            "entrypoints": {
+              "main": ["com.pvpmod.PvpMod"]
+            },
+            "depends": {
+              "fabricloader": ">=0.20.1",
+              "minecraft": "~26.1.2",
+              "java": ">=25",
+              "fabric-api": "*"
+            }
+          }
+          EOF_MODJSON
+          cat > src/main/java/com/pvpmod/PvpMod.java <<'EOF_JAVA'
+          package com.pvpmod;
+
+          /*
+           * PvpMod - ONE FILE. Fabric, Minecraft 26.1.2 (unobfuscated, Mojang names), Java 25.
+           *
+           * Put this at: src/main/java/com/pvpmod/PvpMod.java
+           * In fabric.mod.json set:  "entrypoints": { "main": [ "com.pvpmod.PvpMod" ] }
+           * Delete the template's example mod / mixin / client classes if the build complains about them.
+           *
+           * FIRST RUN: in the server console type:   pvp owner add <YourName>
+           *
+           * Config lives in  config/pvpmod/ :
+           *   config.json  kits.json  gamemodes.json  arenas.json  ratings.json  playerkits/<uuid>.json  audit.log
+           *
+           * Covers: server kits + presets, custom kits (max 3, item whitelist), gamemodes, arenas, duels
+           * (accept/decline/countdown), ELO (starts at 0), 15 tiers (LT/MT/HT 5..1, MT = exactly one ELO),
+           * overall tier, admin tier tools with audit log, forfeit-on-logout (combat tag).
+           * NOT in this file yet: chest GUI for kit selection.
+           *
+           * If GitHub Actions shows compile errors, they will almost certainly be in a few spots that touch
+           * Minecraft/Fabric API names for 26.1.2: ops(), the three ServerLivingEntityEvents / ServerPlayConnectionEvents
+           * lambdas, p.connection.teleport(...), getFoodData(). Paste the first errors and they get fixed fast.
+           */
+
+          import com.google.gson.*;
+          import com.google.gson.reflect.TypeToken;
+          import com.mojang.brigadier.CommandDispatcher;
+          import com.mojang.brigadier.arguments.BoolArgumentType;
+          import com.mojang.brigadier.arguments.IntegerArgumentType;
+          import com.mojang.brigadier.arguments.StringArgumentType;
+          import com.mojang.brigadier.builder.LiteralArgumentBuilder;
+          import com.mojang.brigadier.builder.RequiredArgumentBuilder;
+          import com.mojang.brigadier.context.CommandContext;
+          import com.mojang.brigadier.exceptions.CommandSyntaxException;
+          import com.mojang.serialization.JsonOps;
+          import net.fabricmc.api.ModInitializer;
+          import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
+          import net.fabricmc.fabric.api.entity.event.v1.ServerLivingEntityEvents;
+          import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
+          import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
+          import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents;
+          import net.fabricmc.loader.api.FabricLoader;
+          import net.minecraft.commands.CommandSourceStack;
+          import net.minecraft.commands.Commands;
+          import net.minecraft.commands.arguments.EntityArgument;
+          import net.minecraft.core.registries.BuiltInRegistries;
+          import net.minecraft.network.chat.Component;
+          import net.minecraft.resources.RegistryOps;
+          import net.minecraft.server.MinecraftServer;
+          import net.minecraft.server.level.ServerPlayer;
+          import net.minecraft.world.entity.Entity;
+          import net.minecraft.world.entity.player.Inventory;
+          import net.minecraft.world.item.ItemStack;
+          import org.slf4j.Logger;
+          import org.slf4j.LoggerFactory;
+
+          import java.io.IOException;
+          import java.lang.reflect.Type;
+          import java.nio.file.*;
+          import java.time.Instant;
+          import java.util.*;
+
+          public class PvpMod implements ModInitializer {
+
+              // =====================================================================
+              //  STATE
+              // =====================================================================
+              static final Logger LOG = LoggerFactory.getLogger("pvpmod");
+              static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
+              static final Path DIR = FabricLoader.getInstance().getConfigDir().resolve("pvpmod");
+              static final Path F_CONFIG = DIR.resolve("config.json");
+              static final Path F_KITS = DIR.resolve("kits.json");
+              static final Path F_MODES = DIR.resolve("gamemodes.json");
+              static final Path F_ARENAS = DIR.resolve("arenas.json");
+              static final Path F_RATINGS = DIR.resolve("ratings.json");
+              static final Path F_CLEANUP = DIR.resolve("cleanup.json");
+              static final Path D_PLAYERKITS = DIR.resolve("playerkits");
+
+              static final Type T_KITS = new TypeToken<Map<String, Kit>>() {}.getType();
+              static final Type T_MODES = new TypeToken<Map<String, Mode>>() {}.getType();
+              static final Type T_ARENAS = new TypeToken<Map<String, Arena>>() {}.getType();
+              static final Type T_RATINGS = new TypeToken<Map<String, Map<String, Integer>>>() {}.getType();
+              static final Type T_CLEANUP = new TypeToken<Map<String, Pos>>() {}.getType();
+
+              static MinecraftServer server;
+              static Config cfg = new Config();
+              static Map<String, Kit> kits = new TreeMap<>();
+              static Map<String, Mode> modes = new TreeMap<>();
+              static Map<String, Arena> arenas = new TreeMap<>();
+              static Map<String, Map<String, Integer>> ratings = new HashMap<>();
+              static Map<String, Pos> cleanup = new HashMap<>(); // players who left mid-duel -> where to send them back
+
+              static final Map<UUID, Map<String, Kit>> playerKits = new HashMap<>();
+              static final Map<UUID, String> selected = new HashMap<>();
+              static final List<Duel> duels = new ArrayList<>();
+              static final Map<UUID, Request> requests = new HashMap<>(); // key = the player being challenged
+              static long tickCount = 0;
+
+              // =====================================================================
+              //  DATA CLASSES
+              // =====================================================================
+              static class Config {
+                  List<String> owners = new ArrayList<>();
+                  int maxCustomKits = 3;
+                  int pointsPerLevel = 200;   // ELO per level (LT5 starts at 0)
+                  int midWidth = 1;           // 1 = MT is exactly one ELO value
+                  int countdownSeconds = 5;
+                  int requestSeconds = 60;
+                  List<String> allowedItems = new ArrayList<>(); // custom kits: empty list = everything allowed
+                  Pos lobby;
+              }
+
+              static class Pos {
+                  double x, y, z;
+                  float yaw, pitch;
+
+                  static Pos of(ServerPlayer p) {
+                      Pos o = new Pos();
+                      o.x = p.getX(); o.y = p.getY(); o.z = p.getZ();
+                      o.yaw = p.getYRot(); o.pitch = p.getXRot();
+                      return o;
+                  }
+              }
+
+              static class Arena { Pos spawn1, spawn2; }
+
+              static class Mode {
+                  String displayName;
+                  List<String> kits = new ArrayList<>();
+                  List<String> arenas = new ArrayList<>();
+                  boolean allowCustomKits = false;
+                  boolean ranked = true;
+                  boolean naturalRegen = true; // only applies while hunger is false
+                  boolean hunger = false;
+              }
+
+              static class Kit {
+                  String name;
+                  boolean custom;
+                  String owner;
+                  Map<String, JsonElement> items = new LinkedHashMap<>(); // slot -> item (as JSON)
+              }
+
+              static class Duel {
+                  UUID a, b;
+                  String nameA, nameB, mode, arena;
+                  int countdown;
+                  boolean active;
+                  Pos originA, originB;
+              }
+
+              static class Request { UUID from; String mode; long expires; }
+
+              // =====================================================================
+              //  TIERS: LT5 MT5 HT5 LT4 ... LT1 MT1 HT1   (MT = exactly one ELO value)
+              // =====================================================================
+              enum Tier {
+                  LT5, MT5, HT5, LT4, MT4, HT4, LT3, MT3, HT3, LT2, MT2, HT2, LT1, MT1, HT1;
+
+                  int minScore() {
+                      int ppl = cfg.pointsPerLevel, mid = cfg.midWidth;
+                      int level = ordinal() / 3, slot = ordinal() % 3;
+                      int midStart = ppl / 2 - mid / 2, midEnd = midStart + mid;
+                      return level * ppl + (slot == 0 ? 0 : slot == 1 ? midStart : midEnd);
+                  }
+
+                  static Optional<Tier> parse(String s) {
+                      try { return Optional.of(valueOf(s.toUpperCase())); } catch (Exception e) { return Optional.empty(); }
+                  }
+              }
+
+              static Tier tierOf(int score) {
+                  int ppl = cfg.pointsPerLevel, mid = cfg.midWidth;
+                  score = Math.max(0, score);
+                  if (score >= ppl * 5) return Tier.HT1;
+                  int level = score / ppl, off = score % ppl;
+                  int midStart = ppl / 2 - mid / 2, midEnd = midStart + mid;
+                  int slot = off < midStart ? 0 : (off < midEnd ? 1 : 2);
+                  return Tier.values()[level * 3 + slot];
+              }
+
+              /** Overall tier = average of the player's tiers across every gamemode they are ranked in. */
+              static Optional<Tier> overallTier(UUID u) {
+                  Map<String, Integer> m = ratings.get(u.toString());
+                  if (m == null || m.isEmpty()) return Optional.empty();
+                  double avg = m.values().stream().mapToInt(v -> tierOf(v).ordinal()).average().orElse(0);
+                  return Optional.of(Tier.values()[(int) Math.round(avg)]);
+              }
+
+              // =====================================================================
+              //  ELO (start 0, K=32, never below 0)
+              // =====================================================================
+              static int[] elo(int winner, int loser) {
+                  double expected = 1.0 / (1 + Math.pow(10, (loser - winner) / 400.0));
+                  int change = (int) Math.round(32 * (1 - expected));
+                  return new int[] { winner + change, Math.max(0, loser - change) };
+              }
+
+              static Integer ratingOrNull(UUID u, String mode) {
+                  Map<String, Integer> m = ratings.get(u.toString());
+                  return m == null ? null : m.get(mode);
+              }
+
+              static int rating(UUID u, String mode) {
+                  Integer r = ratingOrNull(u, mode);
+                  return r == null ? 0 : r;
+              }
+
+              static void setRating(UUID u, String mode, int v) {
+                  ratings.computeIfAbsent(u.toString(), k -> new HashMap<>()).put(mode, v);
+                  write(F_RATINGS, ratings);
+              }
+
+              // =====================================================================
+              //  INIT
+              // =====================================================================
+              @Override
+              public void onInitialize() {
+                  ServerLifecycleEvents.SERVER_STARTED.register(s -> { server = s; loadAll(); });
+                  ServerLifecycleEvents.SERVER_STOPPING.register(s -> {
+                      for (Duel d : duels) { cleanup.put(d.a.toString(), d.originA); cleanup.put(d.b.toString(), d.originB); }
+                      write(F_CLEANUP, cleanup);
+                  });
+                  ServerTickEvents.END_SERVER_TICK.register(PvpMod::tick);
+                  CommandRegistrationCallback.EVENT.register((dispatcher, access, env) -> registerCommands(dispatcher));
+
+                  // PvP only counts inside your own duel, and only after the countdown.
+                  ServerLivingEntityEvents.ALLOW_DAMAGE.register((entity, source, amount) -> {
+                      if (!(entity instanceof ServerPlayer victim)) return true;
+                      Duel vd = duelOf(victim.getUUID());
+                      Entity attacker = source.getEntity();
+                      if (attacker instanceof ServerPlayer atk) {
+                          Duel ad = duelOf(atk.getUUID());
+                          if (vd == null || ad != vd) return false;
+                          return vd.active;
+                      }
+                      if (vd != null && !vd.active) return false; // safe during countdown
+                      return true;
+                  });
+
+                  // A "kill" inside a duel ends the duel instead of really killing the player.
+                  ServerLivingEntityEvents.ALLOW_DEATH.register((entity, source, amount) -> {
+                      if (entity instanceof ServerPlayer victim) {
+                          Duel d = duelOf(victim.getUUID());
+                          if (d != null) {
+                              UUID winner = d.a.equals(victim.getUUID()) ? d.b : d.a;
+                              endDuel(d, winner, "kill", null);
+                              return false;
+                          }
+                      }
+                      return true;
+                  });
+
+                  // Combat tag: leaving a duel = you lose.
+                  ServerPlayConnectionEvents.DISCONNECT.register((handler, s) -> onLeave(handler.getPlayer()));
+                  ServerPlayConnectionEvents.JOIN.register((handler, sender, s) -> onJoin(handler.getPlayer()));
+              }
+
+              // =====================================================================
+              //  LOAD / SAVE
+              // =====================================================================
+              @SuppressWarnings("unchecked")
+              static <T> T read(Path p, Type t, T fallback) {
+                  try {
+                      if (Files.exists(p)) {
+                          T v = GSON.fromJson(Files.readString(p), t);
+                          if (v != null) return v;
+                      }
+                  } catch (Exception e) {
+                      LOG.warn("Could not read {}", p, e);
+                  }
+                  return fallback;
+              }
+
+              static void write(Path p, Object o) {
+                  try {
+                      Files.createDirectories(p.getParent());
+                      Files.writeString(p, GSON.toJson(o));
+                  } catch (IOException e) {
+                      LOG.warn("Could not write {}", p, e);
+                  }
+              }
+
+              static void loadAll() {
+                  boolean firstRun = !Files.exists(F_KITS);
+                  cfg = read(F_CONFIG, Config.class, new Config());
+                  write(F_CONFIG, cfg);
+                  kits = new TreeMap<>(read(F_KITS, T_KITS, new TreeMap<String, Kit>()));
+                  if (firstRun) { addPresetKits(); write(F_KITS, kits); }
+                  if (!Files.exists(F_MODES)) { modes = defaultModes(); write(F_MODES, modes); }
+                  else modes = new TreeMap<>(read(F_MODES, T_MODES, new TreeMap<String, Mode>()));
+                  arenas = new TreeMap<>(read(F_ARENAS, T_ARENAS, new TreeMap<String, Arena>()));
+                  ratings = read(F_RATINGS, T_RATINGS, new HashMap<String, Map<String, Integer>>());
+                  cleanup = read(F_CLEANUP, T_CLEANUP, new HashMap<String, Pos>());
+                  playerKits.clear();
+              }
+
+              static Map<String, Kit> playerKits(UUID u) {
+                  return playerKits.computeIfAbsent(u, k ->
+                      new TreeMap<>(read(D_PLAYERKITS.resolve(u + ".json"), T_KITS, new TreeMap<String, Kit>())));
+              }
+
+              static void savePlayerKits(UUID u) { write(D_PLAYERKITS.resolve(u + ".json"), playerKits(u)); }
+
+              // =====================================================================
+              //  PRESETS (generated only when kits.json does not exist yet)
+              //  Items are JSON in the 1.21.5+ item format. If one ever fails to load it is skipped and logged.
+              // =====================================================================
+              static JsonObject stack(String id, int count) {
+                  JsonObject o = new JsonObject();
+                  o.addProperty("id", "minecraft:" + id);
+                  o.addProperty("count", count);
+                  return o;
+              }
+
+              static JsonObject gear(String id, Object... ench) {
+                  JsonObject o = stack(id, 1);
+                  JsonObject comps = new JsonObject();
+                  comps.add("minecraft:unbreakable", new JsonObject());
+                  if (ench.length > 0) {
+                      JsonObject e = new JsonObject();
+                      for (int i = 0; i < ench.length; i += 2) e.addProperty("minecraft:" + ench[i], (Integer) ench[i + 1]);
+                      comps.add("minecraft:enchantments", e);
+                  }
+                  o.add("components", comps);
+                  return o;
+              }
+
+              static JsonObject potion(String id, String type) {
+                  JsonObject o = stack(id, 1);
+                  JsonObject comps = new JsonObject();
+                  JsonObject pc = new JsonObject();
+                  pc.addProperty("potion", "minecraft:" + type);
+                  comps.add("minecraft:potion_contents", pc);
+                  o.add("components", comps);
+                  return o;
+              }
+
+              static Kit newKit(String name) {
+                  Kit k = new Kit();
+                  k.name = name;
+                  return k;
+              }
+
+              static void diamondArmor(Kit k) {
+                  k.items.put("36", gear("diamond_boots", "protection", 3, "unbreaking", 3));
+                  k.items.put("37", gear("diamond_leggings", "protection", 3, "unbreaking", 3));
+                  k.items.put("38", gear("diamond_chestplate", "protection", 3, "unbreaking", 3));
+                  k.items.put("39", gear("diamond_helmet", "protection", 3, "unbreaking", 3));
+              }
+
+              static void addPresetKits() {
+                  Kit nodebuff = newKit("nodebuff");
+                  diamondArmor(nodebuff);
+                  nodebuff.items.put("0", gear("diamond_sword", "sharpness", 2, "unbreaking", 3));
+                  nodebuff.items.put("1", stack("ender_pearl", 16));
+                  for (int i = 2; i <= 35; i++) nodebuff.items.put(String.valueOf(i), potion("splash_potion", "strong_healing"));
+
+                  Kit sumo = newKit("sumo"); // empty on purpose: bare hands
+
+                  Kit sword = newKit("sword");
+                  diamondArmor(sword);
+                  sword.items.put("0", gear("diamond_sword", "sharpness", 2, "unbreaking", 3));
+                  sword.items.put("1", stack("golden_apple", 8));
+
+                  Kit axe = newKit("axe");
+                  diamondArmor(axe);
+                  axe.items.put("0", gear("diamond_axe", "sharpness", 2, "unbreaking", 3));
+                  axe.items.put("1", stack("golden_apple", 8));
+                  axe.items.put("40", gear("shield", "unbreaking", 3));
+
+                  Kit bow = newKit("bow");
+                  diamondArmor(bow);
+                  bow.items.put("0", gear("bow", "power", 3, "infinity", 1));
+                  bow.items.put("1", gear("diamond_sword", "unbreaking", 3));
+                  bow.items.put("9", stack("arrow", 1));
+
+                  for (Kit k : List.of(nodebuff, sumo, sword, axe, bow)) kits.put(k.name, k);
+              }
+
+              static Mode mode(String display, String kit, boolean custom, boolean regen) {
+                  Mode m = new Mode();
+                  m.displayName = display;
+                  m.kits.add(kit);
+                  m.allowCustomKits = custom;
+                  m.naturalRegen = regen;
+                  return m;
+              }
+
+              static Map<String, Mode> defaultModes() {
+                  Map<String, Mode> m = new TreeMap<>();
+                  m.put("nodebuff", mode("NoDebuff", "nodebuff", false, false));
+                  m.put("sumo", mode("Sumo", "sumo", false, true));
+                  m.put("sword", mode("Sword", "sword", true, true));
+                  m.put("axe", mode("Axe", "axe", true, true));
+                  m.put("bow", mode("Bow", "bow", true, true));
+                  return m;
+              }
+
+              // =====================================================================
+              //  KIT HELPERS
+              // =====================================================================
+              static RegistryOps<JsonElement> ops() {
+                  return server.registryAccess().createSerializationContext(JsonOps.INSTANCE);
+              }
+
+              static Kit capture(ServerPlayer p, String name, boolean custom, List<String> rejected) {
+                  Kit k = new Kit();
+                  k.name = name;
+                  k.custom = custom;
+                  k.owner = custom ? p.getUUID().toString() : null;
+                  Inventory inv = p.getInventory();
+                  var ops = ops();
+                  for (int i = 0; i < inv.getContainerSize(); i++) {
+                      ItemStack s = inv.getItem(i);
+                      if (s.isEmpty()) continue;
+                      String id = BuiltInRegistries.ITEM.getKey(s.getItem()).toString();
+                      if (custom && !cfg.allowedItems.isEmpty() && !cfg.allowedItems.contains(id)) {
+                          rejected.add(id);
+                          continue;
+                      }
+                      k.items.put(String.valueOf(i), ItemStack.CODEC.encodeStart(ops, s).getOrThrow());
+                  }
+                  return k;
+              }
+
+              static void applyKit(ServerPlayer p, Kit k) {
+                  Inventory inv = p.getInventory();
+                  inv.clearContent();
+                  var ops = ops();
+                  for (Map.Entry<String, JsonElement> e : k.items.entrySet()) {
+                      ItemStack s = ItemStack.CODEC.parse(ops, e.getValue()).result().orElse(null);
+                      if (s == null || s.isEmpty()) {
+                          LOG.warn("Kit '{}' slot {} could not be loaded and was skipped", k.name, e.getKey());
+                          continue;
+                      }
+                      try {
+                          inv.setItem(Integer.parseInt(e.getKey()), s);
+                      } catch (Exception ex) {
+                          LOG.warn("Kit '{}' slot {} invalid", k.name, e.getKey());
+                      }
+                  }
+              }
+
+              static Kit findKit(ServerPlayer p, String name) {
+                  Kit k = playerKits(p.getUUID()).get(name);
+                  return k != null ? k : kits.get(name);
+              }
+
+              /** Picks the kit a player fights with in a mode: their selection if valid, otherwise the mode's first kit. */
+              static Kit kitFor(ServerPlayer p, Mode m) {
+                  String sel = selected.get(p.getUUID());
+                  if (sel != null) {
+                      Kit custom = playerKits(p.getUUID()).get(sel);
+                      if (custom != null && m.allowCustomKits) return custom;
+                      Kit server = kits.get(sel);
+                      if (server != null && m.kits.contains(sel)) return server;
+                      msg(p, "§eYour selected kit '" + sel + "' isn't allowed in this gamemode, using the default.");
+                  }
+                  for (String name : m.kits) if (kits.containsKey(name)) return kits.get(name);
+                  return null;
+              }
+
+              static String cleanName(String s) {
+                  s = s.toLowerCase();
+                  return s.matches("[a-z0-9_-]{1,16}") ? s : null;
+              }
+
+              // =====================================================================
+              //  COMMAND HELPERS
+              // =====================================================================
+              static boolean isOwner(CommandSourceStack s) {
+                  ServerPlayer p = s.getPlayer(); // null = console
+                  return p == null || cfg.owners.contains(p.getUUID().toString());
+              }
+
+              static int ok(CommandContext<CommandSourceStack> c, String m) {
+                  c.getSource().sendSuccess(() -> Component.literal(m), false);
+                  return 1;
+              }
+
+              static int fail(CommandContext<CommandSourceStack> c, String m) {
+                  c.getSource().sendFailure(Component.literal("§c" + m));
+                  return 0;
+              }
+
+              static void msg(ServerPlayer p, String m) { p.sendSystemMessage(Component.literal(m)); }
+
+              static ServerPlayer player(UUID u) { return server.getPlayerList().getPlayer(u); }
+
+              static RequiredArgumentBuilder<CommandSourceStack, String> word(String n) {
+                  return Commands.argument(n, StringArgumentType.word());
+              }
+
+              static LiteralArgumentBuilder<CommandSourceStack> lit(String n) { return Commands.literal(n); }
+
+              static String arg(CommandContext<CommandSourceStack> c, String n) { return StringArgumentType.getString(c, n).toLowerCase(); }
+
+              // =====================================================================
+              //  COMMANDS
+              // =====================================================================
+              static void registerCommands(CommandDispatcher<CommandSourceStack> d) {
+
+                  d.register(lit("kit")
+                      .then(lit("list").executes(PvpMod::kitList))
+                      .then(lit("select").then(word("name").executes(PvpMod::kitSelect)))
+                      .then(lit("load").then(word("name").executes(PvpMod::kitLoad)))
+                      .then(lit("save").then(word("name").executes(PvpMod::kitSave)))
+                      .then(lit("remove").then(word("name").executes(PvpMod::kitRemove)))
+                      .then(lit("create").requires(PvpMod::isOwner).then(word("name").executes(PvpMod::kitCreate)))
+                      .then(lit("delete").requires(PvpMod::isOwner).then(word("name").executes(PvpMod::kitDelete))));
+
+                  d.register(lit("mode")
+                      .then(lit("list").executes(PvpMod::modeList))
+                      .then(lit("info").then(word("mode").executes(PvpMod::modeInfo)))
+                      .then(lit("create").requires(PvpMod::isOwner).then(word("mode").executes(PvpMod::modeCreate)))
+                      .then(lit("delete").requires(PvpMod::isOwner).then(word("mode").executes(PvpMod::modeDelete)))
+                      .then(lit("kit").requires(PvpMod::isOwner)
+                          .then(lit("add").then(word("mode").then(word("item").executes(c -> modeEdit(c, true, true)))))
+                          .then(lit("remove").then(word("mode").then(word("item").executes(c -> modeEdit(c, true, false))))))
+                      .then(lit("arena").requires(PvpMod::isOwner)
+                          .then(lit("add").then(word("mode").then(word("item").executes(c -> modeEdit(c, false, true)))))
+                          .then(lit("remove").then(word("mode").then(word("item").executes(c -> modeEdit(c, false, false))))))
+                      .then(lit("set").requires(PvpMod::isOwner)
+                          .then(word("mode").then(word("flag").then(
+                              Commands.argument("value", BoolArgumentType.bool()).executes(PvpMod::modeSet))))));
+
+                  d.register(lit("arena").requires(PvpMod::isOwner)
+                      .then(lit("list").executes(PvpMod::arenaList))
+                      .then(lit("create").then(word("name").executes(PvpMod::arenaCreate)))
+                      .then(lit("setspawn").then(word("name").then(
+                          Commands.argument("n", IntegerArgumentType.integer(1, 2)).executes(PvpMod::arenaSetSpawn))))
+                      .then(lit("delete").then(word("name").executes(PvpMod::arenaDelete))));
+
+                  d.register(lit("pvp").requires(PvpMod::isOwner)
+                      .then(lit("setlobby").executes(PvpMod::setLobby))
+                      .then(lit("reload").executes(c -> { loadAll(); return ok(c, "§aReloaded."); }))
+                      .then(lit("owner").then(lit("add").then(
+                          Commands.argument("player", EntityArgument.player()).executes(PvpMod::addOwner)))));
+
+                  d.register(lit("duel")
+                      .then(lit("accept").executes(PvpMod::duelAccept))
+                      .then(lit("decline").executes(PvpMod::duelDecline))
+                      .then(lit("forfeit").executes(PvpMod::duelForfeit))
+                      .then(Commands.argument("player", EntityArgument.player())
+                          .executes(c -> duelRequest(c, null))
+                          .then(word("mode").executes(c -> duelRequest(c, arg(c, "mode"))))));
+
+                  d.register(lit("tier")
+                      .executes(c -> tierShow(c, c.getSource().getPlayerOrException()))
+                      .then(lit("get").then(Commands.argument("player", EntityArgument.player())
+                          .executes(c -> tierShow(c, EntityArgument.getPlayer(c, "player")))))
+                      .then(lit("set").requires(PvpMod::isOwner)
+                          .then(Commands.argument("player", EntityArgument.player())
+                              .then(word("mode").then(word("tier")
+                                  .executes(c -> tierSet(c, ""))
+                                  .then(Commands.argument("reason", StringArgumentType.greedyString())
+                                      .executes(c -> tierSet(c, StringArgumentType.getString(c, "reason"))))))))
+                      .then(lit("reset").requires(PvpMod::isOwner)
+                          .then(Commands.argument("player", EntityArgument.player())
+                              .executes(c -> tierReset(c, null))
+                              .then(word("mode").executes(c -> tierReset(c, arg(c, "mode")))))));
+              }
+
+              // ---------- /kit ----------
+              static int kitList(CommandContext<CommandSourceStack> c) throws CommandSyntaxException {
+                  ServerPlayer p = c.getSource().getPlayerOrException();
+                  Map<String, Kit> mine = playerKits(p.getUUID());
+                  ok(c, "§6Server kits: §f" + String.join(", ", kits.keySet()));
+                  return ok(c, "§6Your kits (" + mine.size() + "/" + cfg.maxCustomKits + "): §f"
+                      + (mine.isEmpty() ? "none" : String.join(", ", mine.keySet())));
+              }
+
+              static int kitSelect(CommandContext<CommandSourceStack> c) throws CommandSyntaxException {
+                  ServerPlayer p = c.getSource().getPlayerOrException();
+                  String name = arg(c, "name");
+                  if (findKit(p, name) == null) return fail(c, "No kit called '" + name + "'. Try /kit list");
+                  selected.put(p.getUUID(), name);
+                  return ok(c, "§aSelected kit §f" + name + "§a. It is used in your next duel (if the gamemode allows it).");
+              }
+
+              static int kitLoad(CommandContext<CommandSourceStack> c) throws CommandSyntaxException {
+                  ServerPlayer p = c.getSource().getPlayerOrException();
+                  if (duelOf(p.getUUID()) != null) return fail(c, "Not during a duel.");
+                  Kit k = findKit(p, arg(c, "name"));
+                  if (k == null) return fail(c, "No such kit.");
+                  applyKit(p, k);
+                  return ok(c, "§aLoaded kit §f" + k.name + "§a. Rearrange it, then /kit save <name> to keep your version.");
+              }
+
+              static int kitSave(CommandContext<CommandSourceStack> c) throws CommandSyntaxException {
+                  ServerPlayer p = c.getSource().getPlayerOrException();
+                  if (duelOf(p.getUUID()) != null) return fail(c, "Not during a duel.");
+                  String name = cleanName(arg(c, "name"));
+                  if (name == null) return fail(c, "Kit names: 1-16 letters, numbers, - or _.");
+                  Map<String, Kit> mine = playerKits(p.getUUID());
+                  if (!mine.containsKey(name) && mine.size() >= cfg.maxCustomKits)
+                      return fail(c, "You already have " + cfg.maxCustomKits + " custom kits. Delete one with /kit remove <name>.");
+                  List<String> rejected = new ArrayList<>();
+                  Kit k = capture(p, name, true, rejected);
+                  if (!rejected.isEmpty()) return fail(c, "Not allowed in custom kits: " + String.join(", ", new TreeSet<>(rejected)));
+                  if (k.items.isEmpty()) return fail(c, "Your inventory is empty.");
+                  mine.put(name, k);
+                  savePlayerKits(p.getUUID());
+                  return ok(c, "§aSaved custom kit §f" + name + " §7(" + mine.size() + "/" + cfg.maxCustomKits + ")");
+              }
+
+              static int kitRemove(CommandContext<CommandSourceStack> c) throws CommandSyntaxException {
+                  ServerPlayer p = c.getSource().getPlayerOrException();
+                  String name = arg(c, "name");
+                  if (playerKits(p.getUUID()).remove(name) == null) return fail(c, "You have no custom kit '" + name + "'.");
+                  savePlayerKits(p.getUUID());
+                  if (name.equals(selected.get(p.getUUID()))) selected.remove(p.getUUID());
+                  return ok(c, "§aRemoved custom kit §f" + name);
+              }
+
+              static int kitCreate(CommandContext<CommandSourceStack> c) throws CommandSyntaxException {
+                  ServerPlayer p = c.getSource().getPlayerOrException();
+                  String name = cleanName(arg(c, "name"));
+                  if (name == null) return fail(c, "Kit names: 1-16 letters, numbers, - or _.");
+                  boolean existed = kits.containsKey(name);
+                  kits.put(name, capture(p, name, false, new ArrayList<>()));
+                  write(F_KITS, kits);
+                  return ok(c, "§a" + (existed ? "Updated" : "Created") + " server kit §f" + name + "§a from your inventory.");
+              }
+
+              static int kitDelete(CommandContext<CommandSourceStack> c) {
+                  String name = arg(c, "name");
+                  if (kits.remove(name) == null) return fail(c, "No such server kit.");
+                  write(F_KITS, kits);
+                  return ok(c, "§aDeleted server kit §f" + name + "§a. (Remove it from gamemodes with /mode kit remove)");
+              }
+
+              // ---------- /mode ----------
+              static int modeList(CommandContext<CommandSourceStack> c) {
+                  return ok(c, "§6Gamemodes: §f" + String.join(", ", modes.keySet()));
+              }
+
+              static int modeInfo(CommandContext<CommandSourceStack> c) {
+                  Mode m = modes.get(arg(c, "mode"));
+                  if (m == null) return fail(c, "No such gamemode.");
+                  return ok(c, "§6" + m.displayName + "\n§7kits: §f" + m.kits + "\n§7arenas: §f" + m.arenas
+                      + "\n§7ranked: §f" + m.ranked + " §7customkits: §f" + m.allowCustomKits
+                      + " §7hunger: §f" + m.hunger + " §7regen: §f" + m.naturalRegen);
+              }
+
+              static int modeCreate(CommandContext<CommandSourceStack> c) {
+                  String name = cleanName(arg(c, "mode"));
+                  if (name == null) return fail(c, "Bad name.");
+                  if (modes.containsKey(name)) return fail(c, "Already exists.");
+                  Mode m = new Mode();
+                  m.displayName = name;
+                  modes.put(name, m);
+                  write(F_MODES, modes);
+                  return ok(c, "§aCreated gamemode §f" + name + "§a. Add kits with /mode kit add, arenas with /mode arena add.");
+              }
+
+              static int modeDelete(CommandContext<CommandSourceStack> c) {
+                  if (modes.remove(arg(c, "mode")) == null) return fail(c, "No such gamemode.");
+                  write(F_MODES, modes);
+                  return ok(c, "§aDeleted.");
+              }
+
+              static int modeEdit(CommandContext<CommandSourceStack> c, boolean kitList, boolean add) {
+                  Mode m = modes.get(arg(c, "mode"));
+                  if (m == null) return fail(c, "No such gamemode.");
+                  String item = arg(c, "item");
+                  List<String> list = kitList ? m.kits : m.arenas;
+                  if (add) {
+                      if (kitList ? !kits.containsKey(item) : !arenas.containsKey(item)) return fail(c, "'" + item + "' doesn't exist.");
+                      if (!list.contains(item)) list.add(item);
+                  } else {
+                      list.remove(item);
+                  }
+                  write(F_MODES, modes);
+                  return ok(c, "§aDone. " + (kitList ? "kits" : "arenas") + ": §f" + list);
+              }
+
+              static int modeSet(CommandContext<CommandSourceStack> c) {
+                  Mode m = modes.get(arg(c, "mode"));
+                  if (m == null) return fail(c, "No such gamemode.");
+                  boolean v = BoolArgumentType.getBool(c, "value");
+                  switch (arg(c, "flag")) {
+                      case "ranked" -> m.ranked = v;
+                      case "customkits" -> m.allowCustomKits = v;
+                      case "hunger" -> m.hunger = v;
+                      case "regen" -> m.naturalRegen = v;
+                      default -> { return fail(c, "Flags: ranked, customkits, hunger, regen"); }
+                  }
+                  write(F_MODES, modes);
+                  return ok(c, "§aUpdated.");
+              }
+
+              // ---------- /arena ----------
+              static int arenaList(CommandContext<CommandSourceStack> c) {
+                  return ok(c, "§6Arenas: §f" + String.join(", ", arenas.keySet()));
+              }
+
+              static int arenaCreate(CommandContext<CommandSourceStack> c) throws CommandSyntaxException {
+                  ServerPlayer p = c.getSource().getPlayerOrException();
+                  String name = cleanName(arg(c, "name"));
+                  if (name == null) return fail(c, "Bad name.");
+                  Arena a = new Arena();
+                  a.spawn1 = Pos.of(p);
+                  a.spawn2 = Pos.of(p);
+                  arenas.put(name, a);
+                  write(F_ARENAS, arenas);
+                  return ok(c, "§aArena §f" + name + "§a created. Both spawns are here; move and use /arena setspawn " + name + " 2");
+              }
+
+              static int arenaSetSpawn(CommandContext<CommandSourceStack> c) throws CommandSyntaxException {
+                  ServerPlayer p = c.getSource().getPlayerOrException();
+                  Arena a = arenas.get(arg(c, "name"));
+                  if (a == null) return fail(c, "No such arena.");
+                  int n = IntegerArgumentType.getInteger(c, "n");
+                  if (n == 1) a.spawn1 = Pos.of(p); else a.spawn2 = Pos.of(p);
+                  write(F_ARENAS, arenas);
+                  return ok(c, "§aSpawn " + n + " set.");
+              }
+
+              static int arenaDelete(CommandContext<CommandSourceStack> c) {
+                  if (arenas.remove(arg(c, "name")) == null) return fail(c, "No such arena.");
+                  write(F_ARENAS, arenas);
+                  return ok(c, "§aDeleted.");
+              }
+
+              // ---------- /pvp ----------
+              static int setLobby(CommandContext<CommandSourceStack> c) throws CommandSyntaxException {
+                  cfg.lobby = Pos.of(c.getSource().getPlayerOrException());
+                  write(F_CONFIG, cfg);
+                  return ok(c, "§aLobby set here.");
+              }
+
+              static int addOwner(CommandContext<CommandSourceStack> c) throws CommandSyntaxException {
+                  ServerPlayer p = EntityArgument.getPlayer(c, "player");
+                  String id = p.getUUID().toString();
+                  if (!cfg.owners.contains(id)) cfg.owners.add(id);
+                  write(F_CONFIG, cfg);
+                  return ok(c, "§a" + p.getName().getString() + " is now an owner. (They may need to rejoin to see owner commands.)");
+              }
+
+              // ---------- /tier ----------
+              static int tierShow(CommandContext<CommandSourceStack> c, ServerPlayer who) {
+                  Map<String, Integer> m = ratings.get(who.getUUID().toString());
+                  String name = who.getName().getString();
+                  if (m == null || m.isEmpty()) return ok(c, "§7" + name + " is unranked.");
+                  StringBuilder sb = new StringBuilder("§6" + name + "'s tiers:");
+                  for (Map.Entry<String, Integer> e : new TreeMap<>(m).entrySet())
+                      sb.append("\n §f").append(e.getKey()).append(": §e").append(tierOf(e.getValue()))
+                        .append(" §7(").append(e.getValue()).append(" ELO)");
+                  sb.append("\n§6Overall: §e").append(overallTier(who.getUUID()).map(Tier::name).orElse("-"));
+                  return ok(c, sb.toString());
+              }
+
+              static int tierSet(CommandContext<CommandSourceStack> c, String reason) throws CommandSyntaxException {
+                  ServerPlayer target = EntityArgument.getPlayer(c, "player");
+                  String mode = arg(c, "mode");
+                  if (!modes.containsKey(mode)) return fail(c, "No such gamemode.");
+                  Optional<Tier> t = Tier.parse(StringArgumentType.getString(c, "tier"));
+                  if (t.isEmpty()) return fail(c, "Tiers: LT5 MT5 HT5 ... LT1 MT1 HT1");
+                  int score = t.get().minScore();
+                  setRating(target.getUUID(), mode, score);
+                  audit(c.getSource().getTextName() + " set " + target.getName().getString() + " (" + target.getUUID()
+                      + ") " + mode + " -> " + t.get() + " [" + score + " ELO] " + reason);
+                  msg(target, "§eAn admin set your §f" + mode + " §etier to §6" + t.get() + ".");
+                  return ok(c, "§aSet " + target.getName().getString() + "'s " + mode + " tier to " + t.get() + " (" + score + " ELO).");
+              }
+
+              static int tierReset(CommandContext<CommandSourceStack> c, String mode) throws CommandSyntaxException {
+                  ServerPlayer target = EntityArgument.getPlayer(c, "player");
+                  String key = target.getUUID().toString();
+                  if (mode == null) ratings.remove(key);
+                  else if (ratings.containsKey(key)) ratings.get(key).remove(mode);
+                  write(F_RATINGS, ratings);
+                  audit(c.getSource().getTextName() + " reset " + target.getName().getString() + " (" + key + ") "
+                      + (mode == null ? "ALL modes" : mode));
+                  return ok(c, "§aReset " + target.getName().getString() + (mode == null ? " in all gamemodes." : " in " + mode + "."));
+              }
+
+              static void audit(String line) {
+                  try {
+                      Files.createDirectories(DIR);
+                      Files.writeString(DIR.resolve("audit.log"), Instant.now() + " " + line + "\n",
+                          StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+                  } catch (IOException e) {
+                      LOG.warn("audit write failed", e);
+                  }
+              }
+
+              // =====================================================================
+              //  DUELS
+              // =====================================================================
+              static Duel duelOf(UUID u) {
+                  for (Duel d : duels) if (d.a.equals(u) || d.b.equals(u)) return d;
+                  return null;
+              }
+
+              static boolean arenaBusy(String name) {
+                  for (Duel d : duels) if (d.arena.equals(name)) return true;
+                  return false;
+              }
+
+              static String freeArena(String mode) {
+                  List<String> opts = new ArrayList<>();
+                  for (String a : modes.get(mode).arenas) {
+                      Arena ar = arenas.get(a);
+                      if (ar != null && ar.spawn1 != null && ar.spawn2 != null && !arenaBusy(a)) opts.add(a);
+                  }
+                  return opts.isEmpty() ? null : opts.get(new Random().nextInt(opts.size()));
+              }
+
+              static int duelRequest(CommandContext<CommandSourceStack> c, String modeName) throws CommandSyntaxException {
+                  ServerPlayer me = c.getSource().getPlayerOrException();
+                  ServerPlayer target = EntityArgument.getPlayer(c, "player");
+                  if (me == target) return fail(c, "You can't duel yourself.");
+                  if (duelOf(me.getUUID()) != null || duelOf(target.getUUID()) != null) return fail(c, "One of you is already in a duel.");
+                  if (modes.isEmpty()) return fail(c, "No gamemodes set up yet.");
+                  String m = modeName == null ? modes.keySet().iterator().next() : modeName;
+                  if (!modes.containsKey(m)) return fail(c, "Unknown gamemode. Options: " + String.join(", ", modes.keySet()));
+                  if (freeArena(m) == null) return fail(c, "No free arena for " + m + " right now.");
+                  Request r = new Request();
+                  r.from = me.getUUID();
+                  r.mode = m;
+                  r.expires = tickCount + cfg.requestSeconds * 20L;
+                  requests.put(target.getUUID(), r);
+                  msg(target, "§6" + me.getName().getString() + " §fchallenged you to §6" + modes.get(m).displayName
+                      + "§f! §a/duel accept §for §c/duel decline");
+                  return ok(c, "§aChallenge sent to " + target.getName().getString() + " (" + modes.get(m).displayName + ").");
+              }
+
+              static int duelAccept(CommandContext<CommandSourceStack> c) throws CommandSyntaxException {
+                  ServerPlayer me = c.getSource().getPlayerOrException();
+                  Request r = requests.remove(me.getUUID());
+                  if (r == null || r.expires < tickCount) return fail(c, "You have no pending duel request.");
+                  ServerPlayer from = player(r.from);
+                  if (from == null) return fail(c, "That player went offline.");
+                  if (duelOf(me.getUUID()) != null || duelOf(from.getUUID()) != null) return fail(c, "One of you is already in a duel.");
+                  String arena = freeArena(r.mode);
+                  if (arena == null) return fail(c, "No free arena right now, try again in a moment.");
+                  startDuel(from, me, r.mode, arena);
+                  return 1;
+              }
+
+              static int duelDecline(CommandContext<CommandSourceStack> c) throws CommandSyntaxException {
+                  ServerPlayer me = c.getSource().getPlayerOrException();
+                  Request r = requests.remove(me.getUUID());
+                  if (r == null) return fail(c, "You have no pending duel request.");
+                  ServerPlayer from = player(r.from);
+                  if (from != null) msg(from, "§c" + me.getName().getString() + " declined your duel.");
+                  return ok(c, "§7Declined.");
+              }
+
+              static int duelForfeit(CommandContext<CommandSourceStack> c) throws CommandSyntaxException {
+                  ServerPlayer me = c.getSource().getPlayerOrException();
+                  Duel d = duelOf(me.getUUID());
+                  if (d == null) return fail(c, "You're not in a duel.");
+                  endDuel(d, d.a.equals(me.getUUID()) ? d.b : d.a, "forfeit", null);
+                  return 1;
+              }
+
+              static void startDuel(ServerPlayer a, ServerPlayer b, String modeName, String arenaName) {
+                  Mode m = modes.get(modeName);
+                  Arena ar = arenas.get(arenaName);
+                  Duel d = new Duel();
+                  d.a = a.getUUID(); d.b = b.getUUID();
+                  d.nameA = a.getName().getString(); d.nameB = b.getName().getString();
+                  d.mode = modeName; d.arena = arenaName;
+                  d.originA = Pos.of(a); d.originB = Pos.of(b);
+                  d.countdown = cfg.countdownSeconds * 20;
+                  d.active = d.countdown <= 0;
+                  duels.add(d);
+                  for (ServerPlayer p : List.of(a, b)) {
+                      resetPlayer(p);
+                      Kit k = kitFor(p, m);
+                      if (k != null) applyKit(p, k);
+                      msg(p, "§6Duel: §f" + d.nameA + " §6vs §f" + d.nameB + " §7(" + m.displayName + (m.ranked ? ", ranked" : "") + ")");
+                  }
+                  tp(a, ar.spawn1);
+                  tp(b, ar.spawn2);
+              }
+
+              static void endDuel(Duel d, UUID winnerId, String why, UUID leaver) {
+                  if (!duels.remove(d)) return;
+                  boolean aWon = winnerId.equals(d.a);
+                  UUID loserId = aWon ? d.b : d.a;
+                  String wn = aWon ? d.nameA : d.nameB, ln = aWon ? d.nameB : d.nameA;
+                  Mode m = modes.get(d.mode);
+
+                  String winElo = "", loseElo = "";
+                  if (m != null && m.ranked) {
+                      int w = rating(winnerId, d.mode), l = rating(loserId, d.mode);
+                      int[] r = elo(w, l);
+                      setRating(winnerId, d.mode, r[0]);
+                      setRating(loserId, d.mode, r[1]);
+                      winElo = " §a+" + (r[0] - w) + " ELO §7(" + r[0] + ", " + tierOf(r[0]) + ")";
+                      loseElo = " §c-" + (l - r[1]) + " ELO §7(" + r[1] + ", " + tierOf(r[1]) + ")";
+                  }
+                  String line = "§6" + wn + " §fdefeated §6" + ln + (why.equals("forfeit") ? " §7(forfeit)" : "");
+
+                  for (UUID u : List.of(d.a, d.b)) {
+                      ServerPlayer p = player(u);
+                      if (p == null) continue;
+                      msg(p, line + (u.equals(winnerId) ? winElo : loseElo));
+                      if (!u.equals(leaver)) {
+                          resetPlayer(p);
+                          tp(p, cfg.lobby != null ? cfg.lobby : (u.equals(d.a) ? d.originA : d.originB));
+                      }
+                  }
+              }
+
+              static void resetPlayer(ServerPlayer p) {
+                  p.getInventory().clearContent();
+                  p.setHealth(p.getMaxHealth());
+                  p.getFoodData().setFoodLevel(20);
+                  p.removeAllEffects();
+                  p.clearFire();
+              }
+
+              static void tp(ServerPlayer p, Pos o) {
+                  if (o != null) p.connection.teleport(o.x, o.y, o.z, o.yaw, o.pitch);
+              }
+
+              static void tick(MinecraftServer s) {
+                  tickCount++;
+                  requests.values().removeIf(r -> r.expires < tickCount);
+                  for (Duel d : new ArrayList<>(duels)) {
+                      ServerPlayer pa = player(d.a), pb = player(d.b);
+                      if (pa == null || pb == null) { // safety net, normally handled by onLeave
+                          endDuel(d, pa == null ? d.b : d.a, "forfeit", pa == null ? d.a : d.b);
+                          continue;
+                      }
+                      if (!d.active) {
+                          if (d.countdown > 0 && d.countdown % 20 == 0) {
+                              msg(pa, "§e" + (d.countdown / 20) + "...");
+                              msg(pb, "§e" + (d.countdown / 20) + "...");
+                          }
+                          d.countdown--;
+                          if (d.countdown <= 0) {
+                              d.active = true;
+                              msg(pa, "§a§lFIGHT!");
+                              msg(pb, "§a§lFIGHT!");
+                          }
+                      }
+                      Mode m = modes.get(d.mode);
+                      if (m != null && !m.hunger) {
+                          int food = m.naturalRegen ? 20 : 17; // 17 = no natural regen, no starving
+                          pa.getFoodData().setFoodLevel(food);
+                          pb.getFoodData().setFoodLevel(food);
+                      }
+                  }
+              }
+
+              // ---------- leaving / rejoining ----------
+              static void onLeave(ServerPlayer p) {
+                  UUID u = p.getUUID();
+                  requests.remove(u);
+                  requests.values().removeIf(r -> r.from.equals(u));
+                  Duel d = duelOf(u);
+                  if (d == null) return;
+                  cleanup.put(u.toString(), u.equals(d.a) ? d.originA : d.originB);
+                  write(F_CLEANUP, cleanup);
+                  endDuel(d, u.equals(d.a) ? d.b : d.a, "forfeit", u);
+              }
+
+              static void onJoin(ServerPlayer p) {
+                  Pos origin = cleanup.remove(p.getUUID().toString());
+                  if (origin == null) return;
+                  write(F_CLEANUP, cleanup);
+                  resetPlayer(p);
+                  tp(p, cfg.lobby != null ? cfg.lobby : origin);
+                  msg(p, "§7You left a duel earlier, so it counted as a loss.");
+              }
+          }
+          EOF_JAVA
+
+      - name: Build the mod
+        run: gradle build
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pvpmod-jar
+          path: build/libs/*.jar
