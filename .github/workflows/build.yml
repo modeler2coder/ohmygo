@@ -173,7 +173,6 @@ jobs:
           import net.minecraft.server.level.ServerLevel;
           import net.minecraft.world.InteractionResult;
           import net.minecraft.world.entity.item.ItemEntity;
-          import net.minecraft.world.entity.projectile.AbstractArrow;
           import net.minecraft.world.item.BlockItem;
           import net.minecraft.world.item.BucketItem;
           import net.minecraft.world.item.Item;
@@ -1262,8 +1261,10 @@ jobs:
                               if (d.level.getBlockState(m) != want) d.level.setBlock(m, want, 2);
                           }
                   AABB box = new AABB(d.sx, d.sy, d.sz, d.sx + d.sw, d.sy + d.sh, d.sz + d.sl);
-                  for (ItemEntity e : d.level.getEntitiesOfClass(ItemEntity.class, box)) e.discard();
-                  for (AbstractArrow e : d.level.getEntitiesOfClass(AbstractArrow.class, box)) e.discard();
+                  // remove dropped items and stuck arrows left in the arena (arrow class names move between versions, so match by type id)
+                  for (Entity e : d.level.getEntitiesOfClass(Entity.class, box,
+                          x -> x instanceof ItemEntity || BuiltInRegistries.ENTITY_TYPE.getKey(x.getType()).toString().endsWith("arrow")))
+                      e.discard();
                   d.snapshot = null;
               }
 
