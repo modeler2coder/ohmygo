@@ -128,7 +128,9 @@ jobs:
            * Covers: server kits + presets, custom kits (max 3, item whitelist), gamemodes, arenas, duels
            * (accept/decline/countdown), ELO (starts at 0), 15 tiers (LT/MT/HT 5..1, MT = exactly one ELO),
            * overall tier, admin tier tools with audit log, forfeit-on-logout (combat tag).
-           * NOT in this file yet: chest GUI for kit selection.
+           * Also: nobody can break/place blocks unless the kit allows it (owners can build outside duels),
+           * arenas have boundaries nobody can leave, /spectate (confined to the boundary), and arenas with
+           * building kits are restored after the duel. NOT in this file yet: chest GUI for kit selection.
            *
            * If GitHub Actions shows compile errors, they will almost certainly be in a few spots that touch
            * Minecraft/Fabric API names for 26.1.2: ops(), the three ServerLivingEntityEvents / ServerPlayConnectionEvents
@@ -164,6 +166,19 @@ jobs:
           import net.minecraft.world.entity.Entity;
           import net.minecraft.world.entity.player.Inventory;
           import net.minecraft.world.item.ItemStack;
+          import net.fabricmc.fabric.api.event.player.PlayerBlockBreakEvents;
+          import net.fabricmc.fabric.api.event.player.UseBlockCallback;
+          import net.minecraft.core.BlockPos;
+          import net.minecraft.server.level.ServerLevel;
+          import net.minecraft.world.InteractionResult;
+          import net.minecraft.world.entity.item.ItemEntity;
+          import net.minecraft.world.entity.projectile.AbstractArrow;
+          import net.minecraft.world.item.BlockItem;
+          import net.minecraft.world.item.BucketItem;
+          import net.minecraft.world.item.Item;
+          import net.minecraft.world.level.GameType;
+          import net.minecraft.world.level.block.state.BlockState;
+          import net.minecraft.world.phys.AABB;
           import org.slf4j.Logger;
           import org.slf4j.LoggerFactory;
 
@@ -207,6 +222,7 @@ jobs:
               static final Map<UUID, String> selected = new HashMap<>();
               static final List<Duel> duels = new ArrayList<>();
               static final Map<UUID, Request> requests = new HashMap<>(); // key = the player being challenged
+              static final Map<UUID, Spec> spectators = new HashMap<>();
               static long tickCount = 0;
 
               // =====================================================================
@@ -219,6 +235,7 @@ jobs:
                   int midWidth = 1;           // 1 = MT is exactly one ELO value
                   int countdownSeconds = 5;
                   int requestSeconds = 60;
+                  int maxRegenVolume = 2_000_000; // biggest arena (in blocks) that can be restored after a building duel
                   List<String> allowedItems = new ArrayList<>(); // custom kits: empty list = everything allowed
                   Pos lobby;
               }
@@ -226,6 +243,7 @@ jobs:
               static class Pos {
                   double x, y, z;
                   float yaw, pitch;
+                  boolean spectatorOnly; // used for the rejoin cleanup
 
                   static Pos of(ServerPlayer p) {
                       Pos o = new Pos();
@@ -235,7 +253,20 @@ jobs:
                   }
               }
 
-              static class Arena { Pos spawn1, spawn2; }
+              static class Arena {
+                  Pos spawn1, spawn2;
+                  int[] pos1, pos2; // opposite corners of the boundary box (block coordinates)
+
+                  boolean hasBounds() { return pos1 != null && pos2 != null; }
+                  int minX() { return Math.min(pos1[0], pos2[0]); }
+                  int minY() { return Math.min(pos1[1], pos2[1]); }
+                  int minZ() { return Math.min(pos1[2], pos2[2]); }
+                  int maxX() { return Math.max(pos1[0], pos2[0]); }
+                  int maxY() { return Math.max(pos1[1], pos2[1]); }
+                  int maxZ() { return Math.max(pos1[2], pos2[2]); }
+                  /** Blocks that get restored: the box plus the floor layer under it. */
+                  long volume() { return (long) (maxX() - minX() + 1) * (maxY() - minY() + 2) * (maxZ() - minZ() + 1); }
+              }
 
               static class Mode {
                   String displayName;
@@ -250,6 +281,7 @@ jobs:
               static class Kit {
                   String name;
                   boolean custom;
+                  boolean build; // true = players may break/place blocks with this kit
                   String owner;
                   Map<String, JsonElement> items = new LinkedHashMap<>(); // slot -> item (as JSON)
               }
@@ -260,7 +292,13 @@ jobs:
                   int countdown;
                   boolean active;
                   Pos originA, originB;
+                  boolean build;
+                  BlockState[] snapshot;
+                  int sx, sy, sz, sw, sh, sl;
+                  ServerLevel level;
               }
+
+              static class Spec { Duel duel; Pos origin; }
 
               static class Request { UUID from; String mode; long expires; }
 
@@ -331,7 +369,7 @@ jobs:
               public void onInitialize() {
                   ServerLifecycleEvents.SERVER_STARTED.register(s -> { server = s; loadAll(); });
                   ServerLifecycleEvents.SERVER_STOPPING.register(s -> {
-                      for (Duel d : duels) { cleanup.put(d.a.toString(), d.originA); cleanup.put(d.b.toString(), d.originB); }
+                      for (Duel d : duels) { restoreBlocks(d); cleanup.put(d.a.toString(), d.originA); cleanup.put(d.b.toString(), d.originB); }
                       write(F_CLEANUP, cleanup);
                   });
                   ServerTickEvents.END_SERVER_TICK.register(PvpMod::tick);
@@ -362,6 +400,17 @@ jobs:
                           }
                       }
                       return true;
+                  });
+
+                  // No breaking or placing blocks, unless you're in a duel whose kits allow building (or you're an owner outside duels).
+                  PlayerBlockBreakEvents.BEFORE.register((world, player, pos, state, blockEntity) ->
+                      !(player instanceof ServerPlayer sp) || canBuild(sp));
+                  UseBlockCallback.EVENT.register((player, world, hand, hit) -> {
+                      if (player instanceof ServerPlayer sp) {
+                          Item held = sp.getItemInHand(hand).getItem();
+                          if ((held instanceof BlockItem || held instanceof BucketItem) && !canBuild(sp)) return InteractionResult.FAIL;
+                      }
+                      return InteractionResult.PASS;
                   });
 
                   // Combat tag: leaving a duel = you lose.
@@ -620,6 +669,8 @@ jobs:
                       .then(lit("load").then(word("name").executes(PvpMod::kitLoad)))
                       .then(lit("save").then(word("name").executes(PvpMod::kitSave)))
                       .then(lit("remove").then(word("name").executes(PvpMod::kitRemove)))
+                      .then(lit("setbuild").requires(PvpMod::isOwner).then(word("name").then(
+                          Commands.argument("value", BoolArgumentType.bool()).executes(PvpMod::kitSetBuild))))
                       .then(lit("create").requires(PvpMod::isOwner).then(word("name").executes(PvpMod::kitCreate)))
                       .then(lit("delete").requires(PvpMod::isOwner).then(word("name").executes(PvpMod::kitDelete))));
 
@@ -641,6 +692,8 @@ jobs:
                   d.register(lit("arena").requires(PvpMod::isOwner)
                       .then(lit("list").executes(PvpMod::arenaList))
                       .then(lit("create").then(word("name").executes(PvpMod::arenaCreate)))
+                      .then(lit("pos1").then(word("name").executes(c -> arenaPos(c, 1))))
+                      .then(lit("pos2").then(word("name").executes(c -> arenaPos(c, 2))))
                       .then(lit("setspawn").then(word("name").then(
                           Commands.argument("n", IntegerArgumentType.integer(1, 2)).executes(PvpMod::arenaSetSpawn))))
                       .then(lit("delete").then(word("name").executes(PvpMod::arenaDelete))));
@@ -658,6 +711,10 @@ jobs:
                       .then(Commands.argument("player", EntityArgument.player())
                           .executes(c -> duelRequest(c, null))
                           .then(word("mode").executes(c -> duelRequest(c, arg(c, "mode"))))));
+
+                  d.register(lit("spectate")
+                      .then(lit("leave").executes(PvpMod::spectateLeave))
+                      .then(Commands.argument("player", EntityArgument.player()).executes(PvpMod::spectate)));
 
                   d.register(lit("tier")
                       .executes(c -> tierShow(c, c.getSource().getPlayerOrException()))
@@ -732,9 +789,19 @@ jobs:
                   String name = cleanName(arg(c, "name"));
                   if (name == null) return fail(c, "Kit names: 1-16 letters, numbers, - or _.");
                   boolean existed = kits.containsKey(name);
-                  kits.put(name, capture(p, name, false, new ArrayList<>()));
+                  Kit made = capture(p, name, false, new ArrayList<>());
+                  if (kits.containsKey(name)) made.build = kits.get(name).build; // editing a kit keeps its build setting
+                  kits.put(name, made);
                   write(F_KITS, kits);
                   return ok(c, "§a" + (existed ? "Updated" : "Created") + " server kit §f" + name + "§a from your inventory.");
+              }
+
+              static int kitSetBuild(CommandContext<CommandSourceStack> c) {
+                  Kit k = kits.get(arg(c, "name"));
+                  if (k == null) return fail(c, "No such server kit.");
+                  k.build = BoolArgumentType.getBool(c, "value");
+                  write(F_KITS, kits);
+                  return ok(c, "§aKit §f" + k.name + "§a: building " + (k.build ? "ON (both players' kits must allow it, arena needs a boundary)" : "OFF"));
               }
 
               static int kitDelete(CommandContext<CommandSourceStack> c) {
@@ -806,7 +873,22 @@ jobs:
 
               // ---------- /arena ----------
               static int arenaList(CommandContext<CommandSourceStack> c) {
-                  return ok(c, "§6Arenas: §f" + String.join(", ", arenas.keySet()));
+                  StringBuilder sb = new StringBuilder("§6Arenas:");
+                  for (Map.Entry<String, Arena> e : arenas.entrySet())
+                      sb.append("\n §f").append(e.getKey()).append(e.getValue().hasBounds() ? " §7(boundary set)" : " §c(NO boundary)");
+                  return ok(c, sb.toString());
+              }
+
+              static int arenaPos(CommandContext<CommandSourceStack> c, int which) throws CommandSyntaxException {
+                  ServerPlayer p = c.getSource().getPlayerOrException();
+                  Arena a = arenas.get(arg(c, "name"));
+                  if (a == null) return fail(c, "No such arena.");
+                  BlockPos bp = p.blockPosition();
+                  int[] v = { bp.getX(), bp.getY(), bp.getZ() };
+                  if (which == 1) a.pos1 = v; else a.pos2 = v;
+                  write(F_ARENAS, arenas);
+                  return ok(c, "§aCorner " + which + " set. Stand on the floor at one corner for pos1, then at the opposite corner "
+                      + "(as high as the fight can go) for pos2." + (a.hasBounds() ? " §7Boundary is active." : ""));
               }
 
               static int arenaCreate(CommandContext<CommandSourceStack> c) throws CommandSyntaxException {
@@ -850,6 +932,39 @@ jobs:
                   if (!cfg.owners.contains(id)) cfg.owners.add(id);
                   write(F_CONFIG, cfg);
                   return ok(c, "§a" + p.getName().getString() + " is now an owner. (They may need to rejoin to see owner commands.)");
+              }
+
+              // ---------- /spectate ----------
+              static int spectate(CommandContext<CommandSourceStack> c) throws CommandSyntaxException {
+                  ServerPlayer me = c.getSource().getPlayerOrException();
+                  ServerPlayer target = EntityArgument.getPlayer(c, "player");
+                  if (duelOf(me.getUUID()) != null) return fail(c, "You're in a duel.");
+                  if (spectators.containsKey(me.getUUID())) return fail(c, "You're already spectating. Use /spectate leave");
+                  Duel d = duelOf(target.getUUID());
+                  if (d == null) return fail(c, target.getName().getString() + " isn't in a duel.");
+                  Arena ar = arenas.get(d.arena);
+                  if (ar == null || !ar.hasBounds()) return fail(c, "That arena has no boundary, so it can't be spectated.");
+                  Spec sp = new Spec();
+                  sp.duel = d;
+                  sp.origin = Pos.of(me);
+                  spectators.put(me.getUUID(), sp);
+                  me.setGameMode(GameType.SPECTATOR);
+                  tp(me, Pos.of(target));
+                  return ok(c, "§aSpectating. §7Use /spectate leave to go back.");
+              }
+
+              static int spectateLeave(CommandContext<CommandSourceStack> c) throws CommandSyntaxException {
+                  ServerPlayer me = c.getSource().getPlayerOrException();
+                  if (!spectators.containsKey(me.getUUID())) return fail(c, "You're not spectating.");
+                  stopSpectating(me);
+                  return 1;
+              }
+
+              static void stopSpectating(ServerPlayer p) {
+                  Spec sp = spectators.remove(p.getUUID());
+                  if (sp == null) return;
+                  p.setGameMode(GameType.SURVIVAL);
+                  tp(p, cfg.lobby != null ? cfg.lobby : sp.origin);
               }
 
               // ---------- /tier ----------
@@ -981,15 +1096,83 @@ jobs:
                   d.originA = Pos.of(a); d.originB = Pos.of(b);
                   d.countdown = cfg.countdownSeconds * 20;
                   d.active = d.countdown <= 0;
+
+                  Kit ka = kitFor(a, m), kb = kitFor(b, m);
+                  boolean bothBuild = ka != null && kb != null && ka.build && kb.build;
+                  boolean anyBuild = (ka != null && ka.build) || (kb != null && kb.build);
+                  String note = "";
+                  if (bothBuild) {
+                      if (!ar.hasBounds()) note = "this arena has no boundary";
+                      else if (ar.volume() > cfg.maxRegenVolume) note = "this arena is too big to restore";
+                      else {
+                          d.level = (ServerLevel) a.level();
+                          takeSnapshot(d, ar);
+                          d.build = true;
+                      }
+                  } else if (anyBuild) {
+                      note = "both players' kits must allow building";
+                  }
                   duels.add(d);
-                  for (ServerPlayer p : List.of(a, b)) {
-                      resetPlayer(p);
-                      Kit k = kitFor(p, m);
-                      if (k != null) applyKit(p, k);
-                      msg(p, "§6Duel: §f" + d.nameA + " §6vs §f" + d.nameB + " §7(" + m.displayName + (m.ranked ? ", ranked" : "") + ")");
+
+                  String blocks = d.build ? "§aBlocks: ON §7(the arena resets afterwards)"
+                      : "§7Blocks: off" + (note.isEmpty() ? "" : " (" + note + ")");
+                  Kit[] chosen = { ka, kb };
+                  ServerPlayer[] ps = { a, b };
+                  for (int i = 0; i < 2; i++) {
+                      resetPlayer(ps[i]);
+                      if (chosen[i] != null) applyKit(ps[i], chosen[i]);
+                      msg(ps[i], "§6Duel: §f" + d.nameA + " §6vs §f" + d.nameB + " §7(" + m.displayName + (m.ranked ? ", ranked" : "") + ")");
+                      msg(ps[i], blocks);
                   }
                   tp(a, ar.spawn1);
                   tp(b, ar.spawn2);
+              }
+
+              // ---------- build rules, boundaries, restoring ----------
+              static boolean canBuild(ServerPlayer p) {
+                  if (spectators.containsKey(p.getUUID())) return false;
+                  Duel d = duelOf(p.getUUID());
+                  if (d != null) return d.active && d.build;
+                  return cfg.owners.contains(p.getUUID().toString()); // owners can edit the world outside duels
+              }
+
+              static void takeSnapshot(Duel d, Arena ar) {
+                  d.sx = ar.minX(); d.sy = ar.minY() - 1; d.sz = ar.minZ();
+                  d.sw = ar.maxX() - ar.minX() + 1;
+                  d.sh = ar.maxY() - ar.minY() + 2;
+                  d.sl = ar.maxZ() - ar.minZ() + 1;
+                  d.snapshot = new BlockState[d.sw * d.sh * d.sl];
+                  BlockPos.MutableBlockPos m = new BlockPos.MutableBlockPos();
+                  int i = 0;
+                  for (int y = 0; y < d.sh; y++)
+                      for (int z = 0; z < d.sl; z++)
+                          for (int x = 0; x < d.sw; x++)
+                              d.snapshot[i++] = d.level.getBlockState(m.set(d.sx + x, d.sy + y, d.sz + z));
+              }
+
+              static void restoreBlocks(Duel d) {
+                  if (d.snapshot == null) return;
+                  BlockPos.MutableBlockPos m = new BlockPos.MutableBlockPos();
+                  int i = 0;
+                  for (int y = 0; y < d.sh; y++)
+                      for (int z = 0; z < d.sl; z++)
+                          for (int x = 0; x < d.sw; x++) {
+                              BlockState want = d.snapshot[i++];
+                              m.set(d.sx + x, d.sy + y, d.sz + z);
+                              if (d.level.getBlockState(m) != want) d.level.setBlock(m, want, 2);
+                          }
+                  AABB box = new AABB(d.sx, d.sy, d.sz, d.sx + d.sw, d.sy + d.sh, d.sz + d.sl);
+                  for (ItemEntity e : d.level.getEntitiesOfClass(ItemEntity.class, box)) e.discard();
+                  for (AbstractArrow e : d.level.getEntitiesOfClass(AbstractArrow.class, box)) e.discard();
+                  d.snapshot = null;
+              }
+
+              /** Pushes a player back inside the arena's boundary box. */
+              static void clamp(ServerPlayer p, Arena ar) {
+                  double x = Math.min(Math.max(p.getX(), ar.minX() + 0.3), ar.maxX() + 1 - 0.3);
+                  double y = Math.min(Math.max(p.getY(), ar.minY()), ar.maxY() + 1);
+                  double z = Math.min(Math.max(p.getZ(), ar.minZ() + 0.3), ar.maxZ() + 1 - 0.3);
+                  if (x != p.getX() || y != p.getY() || z != p.getZ()) p.connection.teleport(x, y, z, p.getYRot(), p.getXRot());
               }
 
               static void endDuel(Duel d, UUID winnerId, String why, UUID leaver) {
@@ -1019,9 +1202,17 @@ jobs:
                           tp(p, cfg.lobby != null ? cfg.lobby : (u.equals(d.a) ? d.originA : d.originB));
                       }
                   }
+                  for (Map.Entry<UUID, Spec> e : new ArrayList<>(spectators.entrySet())) {
+                      if (e.getValue().duel != d) continue;
+                      ServerPlayer sp = player(e.getKey());
+                      if (sp != null) { msg(sp, "§7The duel ended."); stopSpectating(sp); }
+                      else spectators.remove(e.getKey());
+                  }
+                  restoreBlocks(d);
               }
 
               static void resetPlayer(ServerPlayer p) {
+                  p.setGameMode(GameType.SURVIVAL);
                   p.getInventory().clearContent();
                   p.setHealth(p.getMaxHealth());
                   p.getFoodData().setFoodLevel(20);
@@ -1036,6 +1227,11 @@ jobs:
               static void tick(MinecraftServer s) {
                   tickCount++;
                   requests.values().removeIf(r -> r.expires < tickCount);
+                  for (Map.Entry<UUID, Spec> e : new ArrayList<>(spectators.entrySet())) {
+                      ServerPlayer sp = player(e.getKey());
+                      Arena ar = arenas.get(e.getValue().duel.arena);
+                      if (sp != null && ar != null && ar.hasBounds()) clamp(sp, ar);
+                  }
                   for (Duel d : new ArrayList<>(duels)) {
                       ServerPlayer pa = player(d.a), pb = player(d.b);
                       if (pa == null || pb == null) { // safety net, normally handled by onLeave
@@ -1054,6 +1250,8 @@ jobs:
                               msg(pb, "§a§lFIGHT!");
                           }
                       }
+                      Arena bounds = arenas.get(d.arena);
+                      if (bounds != null && bounds.hasBounds()) { clamp(pa, bounds); clamp(pb, bounds); }
                       Mode m = modes.get(d.mode);
                       if (m != null && !m.hunger) {
                           int food = m.naturalRegen ? 20 : 17; // 17 = no natural regen, no starving
@@ -1068,6 +1266,13 @@ jobs:
                   UUID u = p.getUUID();
                   requests.remove(u);
                   requests.values().removeIf(r -> r.from.equals(u));
+                  Spec watching = spectators.remove(u);
+                  if (watching != null) {
+                      watching.origin.spectatorOnly = true;
+                      cleanup.put(u.toString(), watching.origin);
+                      write(F_CLEANUP, cleanup);
+                      return;
+                  }
                   Duel d = duelOf(u);
                   if (d == null) return;
                   cleanup.put(u.toString(), u.equals(d.a) ? d.originA : d.originB);
@@ -1079,6 +1284,11 @@ jobs:
                   Pos origin = cleanup.remove(p.getUUID().toString());
                   if (origin == null) return;
                   write(F_CLEANUP, cleanup);
+                  if (origin.spectatorOnly) {
+                      p.setGameMode(GameType.SURVIVAL);
+                      tp(p, cfg.lobby != null ? cfg.lobby : origin);
+                      return;
+                  }
                   resetPlayer(p);
                   tp(p, cfg.lobby != null ? cfg.lobby : origin);
                   msg(p, "§7You left a duel earlier, so it counted as a loss.");
