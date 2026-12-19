@@ -128,7 +128,8 @@ jobs:
            * Covers: server kits + presets, custom kits (max 3, item whitelist), gamemodes, arenas, duels
            * (accept/decline/countdown), ELO (starts at 0), 15 tiers (LT/MT/HT 5..1, MT = exactly one ELO),
            * overall tier, admin tier tools with audit log, forfeit-on-logout (combat tag).
-           * Also: nobody can break/place blocks unless the kit allows it (owners can build outside duels),
+           * Also: players can rearrange a server kit's layout (/kit editlayout, savelayout) and matches load it their way,
+           * nobody can break/place blocks unless the kit allows it (owners can build outside duels),
            * arenas have boundaries nobody can leave, /spectate (confined to the boundary), and arenas with
            * building kits are restored after the duel. NOT in this file yet: chest GUI for kit selection.
            *
@@ -203,12 +204,14 @@ jobs:
               static final Path F_RATINGS = DIR.resolve("ratings.json");
               static final Path F_CLEANUP = DIR.resolve("cleanup.json");
               static final Path D_PLAYERKITS = DIR.resolve("playerkits");
+              static final Path D_LAYOUTS = DIR.resolve("layouts");
 
               static final Type T_KITS = new TypeToken<Map<String, Kit>>() {}.getType();
               static final Type T_MODES = new TypeToken<Map<String, Mode>>() {}.getType();
               static final Type T_ARENAS = new TypeToken<Map<String, Arena>>() {}.getType();
               static final Type T_RATINGS = new TypeToken<Map<String, Map<String, Integer>>>() {}.getType();
               static final Type T_CLEANUP = new TypeToken<Map<String, Pos>>() {}.getType();
+              static final Type T_LAYOUT = new TypeToken<Map<String, Map<String, JsonElement>>>() {}.getType();
 
               static MinecraftServer server;
               static Config cfg = new Config();
@@ -220,6 +223,7 @@ jobs:
 
               static final Map<UUID, Map<String, Kit>> playerKits = new HashMap<>();
               static final Map<UUID, String> selected = new HashMap<>();
+              static final Map<UUID, Map<String, Map<String, JsonElement>>> layouts = new HashMap<>(); // player -> kit -> slot -> item
               static final List<Duel> duels = new ArrayList<>();
               static final Map<UUID, Request> requests = new HashMap<>(); // key = the player being challenged
               static final Map<UUID, Spec> spectators = new HashMap<>();
@@ -421,17 +425,20 @@ jobs:
               // =====================================================================
               //  LOAD / SAVE
               // =====================================================================
-              @SuppressWarnings("unchecked")
-              static <T> T read(Path p, Type t, T fallback) {
+              static Object read(Path p, Type t) {
                   try {
-                      if (Files.exists(p)) {
-                          T v = GSON.fromJson(Files.readString(p), t);
-                          if (v != null) return v;
-                      }
+                      if (Files.exists(p)) return GSON.fromJson(Files.readString(p), t);
                   } catch (Exception e) {
                       LOG.warn("Could not read {}", p, e);
                   }
-                  return fallback;
+                  return null;
+              }
+
+              /** Reads a JSON object as a Map (empty if the file is missing or broken). */
+              @SuppressWarnings("unchecked")
+              static <K, V> Map<K, V> readMap(Path p, Type t) {
+                  Object o = read(p, t);
+                  return o instanceof Map<?, ?> m ? (Map<K, V>) m : new HashMap<>();
               }
 
               static void write(Path p, Object o) {
@@ -445,21 +452,23 @@ jobs:
 
               static void loadAll() {
                   boolean firstRun = !Files.exists(F_KITS);
-                  cfg = read(F_CONFIG, Config.class, new Config());
+                  Object loadedCfg = read(F_CONFIG, Config.class);
+                  cfg = loadedCfg instanceof Config c ? c : new Config();
                   write(F_CONFIG, cfg);
-                  kits = new TreeMap<>(read(F_KITS, T_KITS, new TreeMap<String, Kit>()));
+                  kits = new TreeMap<>(PvpMod.<String, Kit>readMap(F_KITS, T_KITS));
                   if (firstRun) { addPresetKits(); write(F_KITS, kits); }
                   if (!Files.exists(F_MODES)) { modes = defaultModes(); write(F_MODES, modes); }
-                  else modes = new TreeMap<>(read(F_MODES, T_MODES, new TreeMap<String, Mode>()));
-                  arenas = new TreeMap<>(read(F_ARENAS, T_ARENAS, new TreeMap<String, Arena>()));
-                  ratings = read(F_RATINGS, T_RATINGS, new HashMap<String, Map<String, Integer>>());
-                  cleanup = read(F_CLEANUP, T_CLEANUP, new HashMap<String, Pos>());
+                  else modes = new TreeMap<>(PvpMod.<String, Mode>readMap(F_MODES, T_MODES));
+                  arenas = new TreeMap<>(PvpMod.<String, Arena>readMap(F_ARENAS, T_ARENAS));
+                  ratings = new HashMap<>(PvpMod.<String, Map<String, Integer>>readMap(F_RATINGS, T_RATINGS));
+                  cleanup = new HashMap<>(PvpMod.<String, Pos>readMap(F_CLEANUP, T_CLEANUP));
                   playerKits.clear();
+                  layouts.clear();
               }
 
               static Map<String, Kit> playerKits(UUID u) {
                   return playerKits.computeIfAbsent(u, k ->
-                      new TreeMap<>(read(D_PLAYERKITS.resolve(u + ".json"), T_KITS, new TreeMap<String, Kit>())));
+                      new TreeMap<>(PvpMod.<String, Kit>readMap(D_PLAYERKITS.resolve(u + ".json"), T_KITS)));
               }
 
               static void savePlayerKits(UUID u) { write(D_PLAYERKITS.resolve(u + ".json"), playerKits(u)); }
@@ -604,6 +613,63 @@ jobs:
                   }
               }
 
+              // ---------- kit layouts: players rearrange a server kit's items; the match loads it their way ----------
+              static Map<String, Map<String, JsonElement>> layouts(UUID u) {
+                  return layouts.computeIfAbsent(u, k ->
+                      new TreeMap<>(PvpMod.<String, Map<String, JsonElement>>readMap(D_LAYOUTS.resolve(u + ".json"), T_LAYOUT)));
+              }
+
+              static void saveLayouts(UUID u) { write(D_LAYOUTS.resolve(u + ".json"), layouts(u)); }
+
+              /** An item in one canonical text form, so two items can be compared reliably. */
+              static String canon(JsonElement e) {
+                  var ops = ops();
+                  ItemStack st = ItemStack.CODEC.parse(ops, e).result().orElse(null);
+                  if (st == null || st.isEmpty()) return null;
+                  return ItemStack.CODEC.encodeStart(ops, st).getOrThrow().toString();
+              }
+
+              /** A layout is valid if it has exactly the kit's items: main inventory + hotbar can be reshuffled, armor/offhand stay put. */
+              static boolean validLayout(Kit base, Map<String, JsonElement> layout) {
+                  List<String> want = new ArrayList<>(), got = new ArrayList<>();
+                  Map<Integer, String> lockedWant = new HashMap<>(), lockedGot = new HashMap<>();
+                  try {
+                      for (Map.Entry<String, JsonElement> e : base.items.entrySet()) {
+                          String c = canon(e.getValue());
+                          if (c == null) return false;
+                          int slot = Integer.parseInt(e.getKey());
+                          if (slot >= 36) lockedWant.put(slot, c); else want.add(c);
+                      }
+                      for (Map.Entry<String, JsonElement> e : layout.entrySet()) {
+                          String c = canon(e.getValue());
+                          if (c == null) return false;
+                          int slot = Integer.parseInt(e.getKey());
+                          if (slot >= 36) lockedGot.put(slot, c); else got.add(c);
+                      }
+                  } catch (Exception ex) {
+                      return false;
+                  }
+                  Collections.sort(want);
+                  Collections.sort(got);
+                  return want.equals(got) && lockedWant.equals(lockedGot);
+              }
+
+              /** The kit as this player arranged it (or the plain kit if they never did, or if the owner changed the kit since). */
+              static Kit withLayout(ServerPlayer p, Kit base) {
+                  Map<String, JsonElement> lay = layouts(p.getUUID()).get(base.name);
+                  if (lay == null) return base;
+                  if (!validLayout(base, lay)) {
+                      msg(p, "§eYour saved layout for '" + base.name + "' no longer matches the kit, so the default layout is used.");
+                      return base;
+                  }
+                  Kit k = new Kit();
+                  k.name = base.name;
+                  k.custom = base.custom;
+                  k.build = base.build;
+                  k.items = lay;
+                  return k;
+              }
+
               static Kit findKit(ServerPlayer p, String name) {
                   Kit k = playerKits(p.getUUID()).get(name);
                   return k != null ? k : kits.get(name);
@@ -616,10 +682,10 @@ jobs:
                       Kit custom = playerKits(p.getUUID()).get(sel);
                       if (custom != null && m.allowCustomKits) return custom;
                       Kit server = kits.get(sel);
-                      if (server != null && m.kits.contains(sel)) return server;
+                      if (server != null && m.kits.contains(sel)) return withLayout(p, server);
                       msg(p, "§eYour selected kit '" + sel + "' isn't allowed in this gamemode, using the default.");
                   }
-                  for (String name : m.kits) if (kits.containsKey(name)) return kits.get(name);
+                  for (String name : m.kits) if (kits.containsKey(name)) return withLayout(p, kits.get(name));
                   return null;
               }
 
@@ -668,6 +734,9 @@ jobs:
                       .then(lit("select").then(word("name").executes(PvpMod::kitSelect)))
                       .then(lit("load").then(word("name").executes(PvpMod::kitLoad)))
                       .then(lit("save").then(word("name").executes(PvpMod::kitSave)))
+                      .then(lit("editlayout").then(word("name").executes(PvpMod::kitEditLayout)))
+                      .then(lit("savelayout").then(word("name").executes(PvpMod::kitSaveLayout)))
+                      .then(lit("resetlayout").then(word("name").executes(PvpMod::kitResetLayout)))
                       .then(lit("remove").then(word("name").executes(PvpMod::kitRemove)))
                       .then(lit("setbuild").requires(PvpMod::isOwner).then(word("name").then(
                           Commands.argument("value", BoolArgumentType.bool()).executes(PvpMod::kitSetBuild))))
@@ -773,6 +842,37 @@ jobs:
                   mine.put(name, k);
                   savePlayerKits(p.getUUID());
                   return ok(c, "§aSaved custom kit §f" + name + " §7(" + mine.size() + "/" + cfg.maxCustomKits + ")");
+              }
+
+              static int kitEditLayout(CommandContext<CommandSourceStack> c) throws CommandSyntaxException {
+                  ServerPlayer p = c.getSource().getPlayerOrException();
+                  if (duelOf(p.getUUID()) != null) return fail(c, "Not during a duel.");
+                  Kit base = kits.get(arg(c, "name"));
+                  if (base == null) return fail(c, "No server kit called '" + arg(c, "name") + "'. (Custom kits: just rearrange and /kit save.)");
+                  applyKit(p, withLayout(p, base));
+                  return ok(c, "§aLoaded §f" + base.name + "§a. Move the items where you want them (you can't change the items themselves, "
+                      + "and armor stays on). Then run §f/kit savelayout " + base.name);
+              }
+
+              static int kitSaveLayout(CommandContext<CommandSourceStack> c) throws CommandSyntaxException {
+                  ServerPlayer p = c.getSource().getPlayerOrException();
+                  if (duelOf(p.getUUID()) != null) return fail(c, "Not during a duel.");
+                  Kit base = kits.get(arg(c, "name"));
+                  if (base == null) return fail(c, "No server kit called '" + arg(c, "name") + "'.");
+                  Kit now = capture(p, base.name, false, new ArrayList<>());
+                  if (!validLayout(base, now.items))
+                      return fail(c, "Your inventory has to contain exactly the kit's items. You can only move them around. "
+                          + "Use /kit editlayout " + base.name + " to start again.");
+                  layouts(p.getUUID()).put(base.name, now.items);
+                  saveLayouts(p.getUUID());
+                  return ok(c, "§aSaved your layout for §f" + base.name + "§a. It loads this way in your matches.");
+              }
+
+              static int kitResetLayout(CommandContext<CommandSourceStack> c) throws CommandSyntaxException {
+                  ServerPlayer p = c.getSource().getPlayerOrException();
+                  if (layouts(p.getUUID()).remove(arg(c, "name")) == null) return fail(c, "You have no saved layout for that kit.");
+                  saveLayouts(p.getUUID());
+                  return ok(c, "§aLayout reset to the default.");
               }
 
               static int kitRemove(CommandContext<CommandSourceStack> c) throws CommandSyntaxException {
