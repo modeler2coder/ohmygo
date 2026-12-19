@@ -1,9 +1,12 @@
 # ONE FILE: this workflow creates the whole mod project and builds it.
 # Put it at  .github/workflows/build.yml  -> every push builds the jar automatically.
-# Get the jar: Actions tab -> latest run -> "pvpmod-jar" at the bottom.
+# Get the jar: your repo's main page -> "Releases" on the right -> click the .jar file (no zip).
 
 name: build
 on: [push, workflow_dispatch]
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -1090,3 +1093,12 @@ jobs:
         with:
           name: pvpmod-jar
           path: build/libs/*.jar
+
+      - name: Publish the plain jar to Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          gh release create "v${{ github.run_number }}" build/libs/*.jar
+          --repo "${{ github.repository }}"
+          --title "PvP Mod build ${{ github.run_number }}"
+          --notes "Plain jar, no zip. Put it in the server's mods folder."
