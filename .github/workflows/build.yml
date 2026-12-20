@@ -128,7 +128,7 @@ jobs:
            * Covers: server kits + presets, custom kits (max 3, item whitelist), gamemodes, arenas, duels
            * (accept/decline/countdown), ELO (starts at 0), 15 tiers (LT/MT/HT 5..1, MT = exactly one ELO),
            * overall tier, admin tier tools with audit log, forfeit-on-logout (combat tag).
-           * Kits can auto-pot (/kit setautopot). /duel <player> opens a chest menu to pick the kit; everyone who joins is sent to the lobby.
+           * Arenas are saved with /arena save and reset after every building duel. Kits can auto-pot (/kit setautopot). /duel <player> opens a chest menu to pick the kit; everyone who joins is sent to the lobby.
            * Also: owner-set protected walls (/arena wall ...), nobody takes damage outside duels,
            * players can rearrange a server kit's layout (/kit editlayout, savelayout) and matches load it their way,
            * nobody can break/place blocks unless the kit allows it (owners can build outside duels),
@@ -189,6 +189,7 @@ jobs:
           import net.minecraft.world.item.Item;
           import net.minecraft.world.item.Items;
           import net.minecraft.world.level.GameType;
+          import net.minecraft.world.level.block.Blocks;
           import net.minecraft.world.level.block.state.BlockState;
           import net.minecraft.world.phys.AABB;
           import org.slf4j.Logger;
@@ -218,6 +219,7 @@ jobs:
               static final Path F_SELECTED = DIR.resolve("selected.json");
               static final Path D_PLAYERKITS = DIR.resolve("playerkits");
               static final Path D_LAYOUTS = DIR.resolve("layouts");
+              static final Path D_TEMPLATES = DIR.resolve("templates");
 
               static final Type T_KITS = new TypeToken<Map<String, Kit>>() {}.getType();
               static final Type T_MODES = new TypeToken<Map<String, Mode>>() {}.getType();
@@ -244,6 +246,7 @@ jobs:
               static final Map<UUID, int[][]> wallSel = new HashMap<>(); // owner's current wall selection (2 corners)
               static final Map<UUID, Long> autoPotLast = new HashMap<>();
               static final Map<UUID, Long> wallWarnLast = new HashMap<>();
+              static final Map<String, Template> templates = new HashMap<>(); // arena -> its saved perfect version
               static final List<Runnable> tasks = new ArrayList<>(); // things to do on the next tick (menu picks, join teleports)
               static long tickCount = 0;
 
@@ -330,6 +333,15 @@ jobs:
               }
 
               static class Spec { Duel duel; Pos origin; }
+
+              /** The saved "perfect" version of an arena. It is put back after every building duel. */
+              static class Template { int sx, sy, sz, sw, sh, sl; BlockState[] states; }
+
+              static class TemplateFile {
+                  int sx, sy, sz, sw, sh, sl;
+                  List<JsonElement> palette = new ArrayList<>();
+                  List<Integer> rle = new ArrayList<>(); // run-length pairs: count, paletteIndex
+              }
 
               static class Request { UUID from; String mode; String kit; boolean custom; long expires; }
 
@@ -518,6 +530,20 @@ jobs:
                   arenas = new TreeMap<>(PvpMod.<String, Arena>readMap(F_ARENAS, T_ARENAS));
                   ratings = new HashMap<>(PvpMod.<String, Map<String, Integer>>readMap(F_RATINGS, T_RATINGS));
                   cleanup = new HashMap<>(PvpMod.<String, Pos>readMap(F_CLEANUP, T_CLEANUP));
+                  templates.clear();
+                  if (Files.isDirectory(D_TEMPLATES)) {
+                      try (var stream = Files.list(D_TEMPLATES)) {
+                          for (Path f : (Iterable<Path>) stream::iterator) {
+                              String n = f.getFileName().toString();
+                              if (!n.endsWith(".json")) continue;
+                              Template t = readTemplate(f);
+                              if (t != null) templates.put(n.substring(0, n.length() - 5), t);
+                              else LOG.warn("Could not load arena template {}", n);
+                          }
+                      } catch (IOException e) {
+                          LOG.warn("Could not list templates", e);
+                      }
+                  }
                   playerKits.clear();
                   layouts.clear();
                   selected.clear();
@@ -838,6 +864,8 @@ jobs:
                       .then(lit("create").then(word("name").executes(PvpMod::arenaCreate)))
                       .then(lit("pos1").then(word("name").executes(c -> arenaPos(c, 1))))
                       .then(lit("pos2").then(word("name").executes(c -> arenaPos(c, 2))))
+                      .then(lit("save").then(word("name").executes(PvpMod::arenaSave)))
+                      .then(lit("reset").then(word("name").executes(PvpMod::arenaReset)))
                       .then(lit("wall")
                           .then(lit("pos1").executes(c -> wallPos(c, 1, false))
                               .then(Commands.argument("pos", BlockPosArgument.blockPos()).executes(c -> wallPos(c, 1, true))))
@@ -1115,7 +1143,31 @@ jobs:
               static int arenaDelete(CommandContext<CommandSourceStack> c) {
                   if (arenas.remove(arg(c, "name")) == null) return fail(c, "No such arena.");
                   write(F_ARENAS, arenas);
+                  templates.remove(arg(c, "name"));
+                  try { Files.deleteIfExists(D_TEMPLATES.resolve(arg(c, "name") + ".json")); } catch (IOException ignored) { }
                   return ok(c, "§aDeleted.");
+              }
+
+              static int arenaSave(CommandContext<CommandSourceStack> c) throws CommandSyntaxException {
+                  ServerPlayer p = c.getSource().getPlayerOrException();
+                  String name = arg(c, "name");
+                  Arena a = arenas.get(name);
+                  if (a == null) return fail(c, "No such arena.");
+                  if (!a.hasBounds()) return fail(c, "Set the boundary first: /arena pos1 and /arena pos2");
+                  if (a.volume() > cfg.maxRegenVolume) return fail(c, "That arena is too big to save (limit " + cfg.maxRegenVolume + " blocks).");
+                  Template t = captureTemplate((ServerLevel) p.level(), a);
+                  templates.put(name, t);
+                  writeTemplate(name, t);
+                  return ok(c, "§aSaved the arena exactly as it looks now. After every building duel it is put back to this "
+                      + "(and it is reset before each duel starts). Run /arena save again if you change the map.");
+              }
+
+              static int arenaReset(CommandContext<CommandSourceStack> c) throws CommandSyntaxException {
+                  ServerPlayer p = c.getSource().getPlayerOrException();
+                  Template t = templates.get(arg(c, "name"));
+                  if (t == null) return fail(c, "That arena has no saved version yet. Build it the way you want, then /arena save " + arg(c, "name"));
+                  int n = applyRegion((ServerLevel) p.level(), t.sx, t.sy, t.sz, t.sw, t.sh, t.sl, t.states);
+                  return ok(c, "§aArena reset (" + n + " blocks fixed).");
               }
 
               // ---------- walls ----------
@@ -1486,7 +1538,9 @@ jobs:
                       else if (ar.volume() > cfg.maxRegenVolume) note = "this arena is too big to restore";
                       else {
                           d.level = (ServerLevel) a.level();
-                          takeSnapshot(d, ar);
+                          Template tpl = templates.get(arenaName);
+                          if (tpl != null) applyRegion(d.level, tpl.sx, tpl.sy, tpl.sz, tpl.sw, tpl.sh, tpl.sl, tpl.states); // start from the saved perfect map
+                          else takeSnapshot(d, ar);
                           d.build = true;
                       }
                   } else if (anyBuild) {
@@ -1534,23 +1588,101 @@ jobs:
                               d.snapshot[i++] = d.level.getBlockState(m.set(d.sx + x, d.sy + y, d.sz + z));
               }
 
-              static void restoreBlocks(Duel d) {
-                  if (d.snapshot == null) return;
+              /** Puts every block in the region back to how it should be. Returns how many blocks had to be fixed. */
+              static int applyRegion(ServerLevel level, int sx, int sy, int sz, int sw, int sh, int sl, BlockState[] states) {
+                  BlockPos.MutableBlockPos m = new BlockPos.MutableBlockPos();
+                  int i = 0, changed = 0;
+                  for (int y = 0; y < sh; y++)
+                      for (int z = 0; z < sl; z++)
+                          for (int x = 0; x < sw; x++) {
+                              BlockState want = states[i++];
+                              m.set(sx + x, sy + y, sz + z);
+                              if (level.getBlockState(m) != want) {
+                                  level.setBlock(m, want, 2);
+                                  changed++;
+                              }
+                          }
+                  // remove dropped items and stuck arrows left in the arena (arrow class names move between versions, so match by type id)
+                  AABB box = new AABB(sx, sy, sz, sx + sw, sy + sh, sz + sl);
+                  for (Entity en : level.getEntitiesOfClass(Entity.class, box,
+                          t -> t instanceof ItemEntity || BuiltInRegistries.ENTITY_TYPE.getKey(t.getType()).toString().endsWith("arrow")))
+                      en.discard();
+                  return changed;
+              }
+
+              /** After a building duel: use the saved perfect version of the arena if there is one, otherwise the copy taken at the start. */
+              static int restoreBlocks(Duel d) {
+                  if (!d.build || d.level == null) return 0;
+                  int n = 0;
+                  try {
+                      Template t = templates.get(d.arena);
+                      if (t != null) n = applyRegion(d.level, t.sx, t.sy, t.sz, t.sw, t.sh, t.sl, t.states);
+                      else if (d.snapshot != null) n = applyRegion(d.level, d.sx, d.sy, d.sz, d.sw, d.sh, d.sl, d.snapshot);
+                  } catch (Exception e) {
+                      LOG.warn("Could not restore arena {}", d.arena, e);
+                  }
+                  d.snapshot = null;
+                  LOG.info("Arena {} restored ({} blocks fixed)", d.arena, n);
+                  return n;
+              }
+
+              static Template captureTemplate(ServerLevel level, Arena ar) {
+                  Template t = new Template();
+                  t.sx = ar.minX(); t.sy = ar.minY() - 1; t.sz = ar.minZ();
+                  t.sw = ar.maxX() - ar.minX() + 1;
+                  t.sh = ar.maxY() - ar.minY() + 2;
+                  t.sl = ar.maxZ() - ar.minZ() + 1;
+                  t.states = new BlockState[t.sw * t.sh * t.sl];
                   BlockPos.MutableBlockPos m = new BlockPos.MutableBlockPos();
                   int i = 0;
-                  for (int y = 0; y < d.sh; y++)
-                      for (int z = 0; z < d.sl; z++)
-                          for (int x = 0; x < d.sw; x++) {
-                              BlockState want = d.snapshot[i++];
-                              m.set(d.sx + x, d.sy + y, d.sz + z);
-                              if (d.level.getBlockState(m) != want) d.level.setBlock(m, want, 2);
-                          }
-                  AABB box = new AABB(d.sx, d.sy, d.sz, d.sx + d.sw, d.sy + d.sh, d.sz + d.sl);
-                  // remove dropped items and stuck arrows left in the arena (arrow class names move between versions, so match by type id)
-                  for (Entity e : d.level.getEntitiesOfClass(Entity.class, box,
-                          x -> x instanceof ItemEntity || BuiltInRegistries.ENTITY_TYPE.getKey(x.getType()).toString().endsWith("arrow")))
-                      e.discard();
-                  d.snapshot = null;
+                  for (int y = 0; y < t.sh; y++)
+                      for (int z = 0; z < t.sl; z++)
+                          for (int x = 0; x < t.sw; x++)
+                              t.states[i++] = level.getBlockState(m.set(t.sx + x, t.sy + y, t.sz + z));
+                  return t;
+              }
+
+              static void writeTemplate(String name, Template t) {
+                  TemplateFile f = new TemplateFile();
+                  f.sx = t.sx; f.sy = t.sy; f.sz = t.sz; f.sw = t.sw; f.sh = t.sh; f.sl = t.sl;
+                  Map<BlockState, Integer> index = new HashMap<>();
+                  int runCount = 0, runIdx = -1;
+                  for (BlockState st : t.states) {
+                      Integer found = index.get(st);
+                      if (found == null) {
+                          found = f.palette.size();
+                          index.put(st, found);
+                          f.palette.add(BlockState.CODEC.encodeStart(JsonOps.INSTANCE, st).getOrThrow());
+                      }
+                      int idx = found;
+                      if (idx == runIdx) {
+                          runCount++;
+                      } else {
+                          if (runCount > 0) { f.rle.add(runCount); f.rle.add(runIdx); }
+                          runIdx = idx;
+                          runCount = 1;
+                      }
+                  }
+                  if (runCount > 0) { f.rle.add(runCount); f.rle.add(runIdx); }
+                  write(D_TEMPLATES.resolve(name + ".json"), f);
+              }
+
+              static Template readTemplate(Path file) {
+                  Object o = read(file, TemplateFile.class);
+                  if (!(o instanceof TemplateFile f)) return null;
+                  List<BlockState> palette = new ArrayList<>();
+                  for (JsonElement e : f.palette)
+                      palette.add(BlockState.CODEC.parse(JsonOps.INSTANCE, e).result().orElse(Blocks.AIR.defaultBlockState()));
+                  Template t = new Template();
+                  t.sx = f.sx; t.sy = f.sy; t.sz = f.sz; t.sw = f.sw; t.sh = f.sh; t.sl = f.sl;
+                  t.states = new BlockState[t.sw * t.sh * t.sl];
+                  int pos = 0;
+                  for (int i = 0; i + 1 < f.rle.size(); i += 2) {
+                      int n = f.rle.get(i);
+                      BlockState st = palette.get(f.rle.get(i + 1));
+                      for (int k = 0; k < n && pos < t.states.length; k++) t.states[pos++] = st;
+                  }
+                  return pos == t.states.length ? t : null;
               }
 
               /** Pushes a player back inside the arena's boundary box. */
@@ -1594,7 +1726,13 @@ jobs:
                       if (sp != null) { msg(sp, "§7The duel ended."); stopSpectating(sp); }
                       else spectators.remove(e.getKey());
                   }
-                  restoreBlocks(d);
+                  int fixed = restoreBlocks(d);
+                  if (d.build) {
+                      for (UUID u : List.of(d.a, d.b)) {
+                          ServerPlayer pl = player(u);
+                          if (pl != null) msg(pl, "§7Arena reset (" + fixed + " blocks fixed).");
+                      }
+                  }
               }
 
               static boolean isHealingPotion(ItemStack st) {
