@@ -128,7 +128,8 @@ jobs:
            * Covers: server kits + presets, custom kits (max 3, item whitelist), gamemodes, arenas, duels
            * (accept/decline/countdown), ELO (starts at 0), 15 tiers (LT/MT/HT 5..1, MT = exactly one ELO),
            * overall tier, admin tier tools with audit log, forfeit-on-logout (combat tag).
-           * Also: owner-set protected walls (/arena wall ...), no totems in duels, nobody takes damage outside duels,
+           * /duel <player> opens a chest menu to pick the kit; everyone who joins is sent to the lobby.
+           * Also: owner-set protected walls (/arena wall ...), nobody takes damage outside duels,
            * players can rearrange a server kit's layout (/kit editlayout, savelayout) and matches load it their way,
            * nobody can break/place blocks unless the kit allows it (owners can build outside duels),
            * arenas have boundaries nobody can leave, /spectate (confined to the boundary), and arenas with
@@ -168,13 +169,20 @@ jobs:
           import net.minecraft.server.level.ServerPlayer;
           import net.minecraft.world.damagesource.DamageTypes;
           import net.minecraft.world.entity.Entity;
+          import net.minecraft.world.entity.player.Player;
+          import net.minecraft.world.inventory.ChestMenu;
+          import net.minecraft.world.inventory.MenuType;
           import net.minecraft.world.entity.player.Inventory;
           import net.minecraft.world.item.ItemStack;
           import net.fabricmc.fabric.api.event.player.PlayerBlockBreakEvents;
           import net.fabricmc.fabric.api.event.player.UseBlockCallback;
           import net.minecraft.core.BlockPos;
+          import net.minecraft.core.component.DataComponents;
           import net.minecraft.server.level.ServerLevel;
+          import net.minecraft.world.Container;
           import net.minecraft.world.InteractionResult;
+          import net.minecraft.world.SimpleContainer;
+          import net.minecraft.world.SimpleMenuProvider;
           import net.minecraft.world.entity.item.ItemEntity;
           import net.minecraft.world.item.BlockItem;
           import net.minecraft.world.item.BucketItem;
@@ -191,6 +199,7 @@ jobs:
           import java.nio.file.*;
           import java.time.Instant;
           import java.util.*;
+          import java.util.function.Consumer;
 
           public class PvpMod implements ModInitializer {
 
@@ -206,6 +215,7 @@ jobs:
               static final Path F_ARENAS = DIR.resolve("arenas.json");
               static final Path F_RATINGS = DIR.resolve("ratings.json");
               static final Path F_CLEANUP = DIR.resolve("cleanup.json");
+              static final Path F_SELECTED = DIR.resolve("selected.json");
               static final Path D_PLAYERKITS = DIR.resolve("playerkits");
               static final Path D_LAYOUTS = DIR.resolve("layouts");
 
@@ -214,6 +224,7 @@ jobs:
               static final Type T_ARENAS = new TypeToken<Map<String, Arena>>() {}.getType();
               static final Type T_RATINGS = new TypeToken<Map<String, Map<String, Integer>>>() {}.getType();
               static final Type T_CLEANUP = new TypeToken<Map<String, Pos>>() {}.getType();
+              static final Type T_SELECTED = new TypeToken<Map<String, String>>() {}.getType();
               static final Type T_LAYOUT = new TypeToken<Map<String, Map<String, JsonElement>>>() {}.getType();
 
               static MinecraftServer server;
@@ -231,6 +242,7 @@ jobs:
               static final Map<UUID, Request> requests = new HashMap<>(); // key = the player being challenged
               static final Map<UUID, Spec> spectators = new HashMap<>();
               static final Map<UUID, int[][]> wallSel = new HashMap<>(); // owner's current wall selection (2 corners)
+              static final List<Runnable> tasks = new ArrayList<>(); // things to do on the next tick (menu picks, join teleports)
               static long tickCount = 0;
 
               // =====================================================================
@@ -243,6 +255,7 @@ jobs:
                   int midWidth = 1;           // 1 = MT is exactly one ELO value
                   int countdownSeconds = 5;
                   int requestSeconds = 60;
+                  boolean teleportOnJoin = true; // everyone who joins is sent to the lobby (needs /pvp setlobby)
                   int maxRegenVolume = 2_000_000; // biggest arena (in blocks) that can be restored after a building duel
                   List<String> allowedItems = new ArrayList<>(); // custom kits: empty list = everything allowed
                   Pos lobby;
@@ -301,6 +314,8 @@ jobs:
                   int countdown;
                   boolean active;
                   Pos originA, originB;
+                  UUID pendingWinner;   // set when someone 'dies'; the duel is really ended on the NEXT tick
+                  String pendingWhy;
                   boolean build;
                   BlockState[] snapshot;
                   int sx, sy, sz, sw, sh, sl;
@@ -309,7 +324,9 @@ jobs:
 
               static class Spec { Duel duel; Pos origin; }
 
-              static class Request { UUID from; String mode; long expires; }
+              static class Request { UUID from; String mode; String kit; boolean custom; long expires; }
+
+              static class Choice { String mode, kit; boolean custom; }
 
               // =====================================================================
               //  TIERS: LT5 MT5 HT5 LT4 ... LT1 MT1 HT1   (MT = exactly one ELO value)
@@ -390,6 +407,7 @@ jobs:
                       Duel vd = duelOf(victim.getUUID());
                       // Outside a duel (lobby, spawn, after a fight, spectating) nothing can hurt you, except falling out of the world and /kill.
                       if (vd == null) return source.is(DamageTypes.FELL_OUT_OF_WORLD) || source.is(DamageTypes.GENERIC_KILL);
+                      if (vd.pendingWinner != null) return false; // duel already decided
                       Entity attacker = source.getEntity();
                       if (attacker instanceof ServerPlayer atk) {
                           Duel ad = duelOf(atk.getUUID());
@@ -400,13 +418,23 @@ jobs:
                       return true;
                   });
 
-                  // A "kill" inside a duel ends the duel instead of really killing the player.
+                  // A "kill" inside a duel decides the duel instead of really killing the player.
+                  // Totems still work: if a totem is in a hand we leave the death alone so the totem pops.
+                  // The duel is ended on the NEXT tick, so effects of the killing blow (like the mace smash)
+                  // finish where the fight was, not at the lobby.
                   ServerLivingEntityEvents.ALLOW_DEATH.register((entity, source, amount) -> {
                       if (entity instanceof ServerPlayer victim) {
                           Duel d = duelOf(victim.getUUID());
                           if (d != null) {
-                              UUID winner = d.a.equals(victim.getUUID()) ? d.b : d.a;
-                              endDuel(d, winner, "kill", null);
+                              boolean unstoppable = source.is(DamageTypes.FELL_OUT_OF_WORLD) || source.is(DamageTypes.GENERIC_KILL);
+                              boolean totem = victim.getMainHandItem().is(Items.TOTEM_OF_UNDYING)
+                                  || victim.getOffhandItem().is(Items.TOTEM_OF_UNDYING);
+                              if (totem && !unstoppable) return true; // let the totem pop
+                              if (d.pendingWinner == null) {
+                                  d.pendingWinner = d.a.equals(victim.getUUID()) ? d.b : d.a;
+                                  d.pendingWhy = "kill";
+                              }
+                              victim.setHealth(1.0f);
                               return false;
                           }
                       }
@@ -481,6 +509,10 @@ jobs:
                   cleanup = new HashMap<>(PvpMod.<String, Pos>readMap(F_CLEANUP, T_CLEANUP));
                   playerKits.clear();
                   layouts.clear();
+                  selected.clear();
+                  for (Map.Entry<String, String> e : PvpMod.<String, String>readMap(F_SELECTED, T_SELECTED).entrySet()) {
+                      try { selected.put(UUID.fromString(e.getKey()), e.getValue()); } catch (Exception ignored) { }
+                  }
               }
 
               static Map<String, Kit> playerKits(UUID u) {
@@ -577,7 +609,7 @@ jobs:
 
               static Map<String, Mode> defaultModes() {
                   Map<String, Mode> m = new TreeMap<>();
-                  m.put("nodebuff", mode("NoDebuff", "nodebuff", false, false));
+                  m.put("nodebuff", mode("NoDebuff", "nodebuff", true, false));
                   m.put("sumo", mode("Sumo", "sumo", false, true));
                   m.put("sword", mode("Sword", "sword", true, true));
                   m.put("axe", mode("Axe", "axe", true, true));
@@ -685,6 +717,18 @@ jobs:
                   k.build = base.build;
                   k.items = lay;
                   return k;
+              }
+
+              static void saveSelected() {
+                  Map<String, String> out = new HashMap<>();
+                  for (Map.Entry<UUID, String> e : selected.entrySet()) out.put(e.getKey().toString(), e.getValue());
+                  write(F_SELECTED, out);
+              }
+
+              static String customModes() {
+                  List<String> names = new ArrayList<>();
+                  for (Map.Entry<String, Mode> e : modes.entrySet()) if (e.getValue().allowCustomKits) names.add(e.getKey());
+                  return String.join(", ", names);
               }
 
               static Kit findKit(ServerPlayer p, String name) {
@@ -830,6 +874,7 @@ jobs:
                   ServerPlayer p = c.getSource().getPlayerOrException();
                   Map<String, Kit> mine = playerKits(p.getUUID());
                   ok(c, "§6Server kits: §f" + String.join(", ", kits.keySet()));
+                  ok(c, "§6Selected kit: §f" + selected.getOrDefault(p.getUUID(), "none (the gamemode's default is used)"));
                   return ok(c, "§6Your kits (" + mine.size() + "/" + cfg.maxCustomKits + "): §f"
                       + (mine.isEmpty() ? "none" : String.join(", ", mine.keySet())));
               }
@@ -839,7 +884,14 @@ jobs:
                   String name = arg(c, "name");
                   if (findKit(p, name) == null) return fail(c, "No kit called '" + name + "'. Try /kit list");
                   selected.put(p.getUUID(), name);
-                  return ok(c, "§aSelected kit §f" + name + "§a. It is used in your next duel (if the gamemode allows it).");
+                  saveSelected();
+                  if (playerKits(p.getUUID()).containsKey(name)) {
+                      String where = customModes();
+                      return ok(c, "§aSelected your custom kit §f" + name + "§a. " + (where.isEmpty()
+                          ? "§cNo gamemode allows custom kits yet. The owner can run: /mode set <mode> customkits true"
+                          : "§7Custom kits work in: §f" + where + "§7. In other modes you get the default kit."));
+                  }
+                  return ok(c, "§aSelected kit §f" + name + "§a. It is used in the gamemodes that include it.");
               }
 
               static int kitLoad(CommandContext<CommandSourceStack> c) throws CommandSyntaxException {
@@ -904,7 +956,7 @@ jobs:
                   String name = arg(c, "name");
                   if (playerKits(p.getUUID()).remove(name) == null) return fail(c, "You have no custom kit '" + name + "'.");
                   savePlayerKits(p.getUUID());
-                  if (name.equals(selected.get(p.getUUID()))) selected.remove(p.getUUID());
+                  if (name.equals(selected.get(p.getUUID()))) { selected.remove(p.getUUID()); saveSelected(); }
                   return ok(c, "§aRemoved custom kit §f" + name);
               }
 
@@ -1205,23 +1257,151 @@ jobs:
                   return opts.isEmpty() ? null : opts.get(new Random().nextInt(opts.size()));
               }
 
+              static String duelCheck(ServerPlayer me, ServerPlayer target) {
+                  if (me == target) return "You can't duel yourself.";
+                  if (duelOf(me.getUUID()) != null || duelOf(target.getUUID()) != null) return "One of you is already in a duel.";
+                  if (spectators.containsKey(me.getUUID()) || spectators.containsKey(target.getUUID())) return "Someone is spectating right now.";
+                  if (modes.isEmpty()) return "No gamemodes set up yet.";
+                  return null;
+              }
+
               static int duelRequest(CommandContext<CommandSourceStack> c, String modeName) throws CommandSyntaxException {
                   ServerPlayer me = c.getSource().getPlayerOrException();
                   ServerPlayer target = EntityArgument.getPlayer(c, "player");
-                  if (me == target) return fail(c, "You can't duel yourself.");
-                  if (duelOf(me.getUUID()) != null || duelOf(target.getUUID()) != null) return fail(c, "One of you is already in a duel.");
-                  if (modes.isEmpty()) return fail(c, "No gamemodes set up yet.");
-                  String m = modeName == null ? modes.keySet().iterator().next() : modeName;
-                  if (!modes.containsKey(m)) return fail(c, "Unknown gamemode. Options: " + String.join(", ", modes.keySet()));
-                  if (freeArena(m) == null) return fail(c, "No free arena for " + m + " right now.");
+                  String err = duelCheck(me, target);
+                  if (err != null) return fail(c, err);
+                  if (modeName != null) { // /duel <player> <mode>: skip the menu, use the mode's default kit
+                      if (!modes.containsKey(modeName)) return fail(c, "Unknown gamemode. Options: " + String.join(", ", modes.keySet()));
+                      if (freeArena(modeName) == null) return fail(c, "No free arena for " + modeName + " right now.");
+                      sendRequest(me, target, modeName, null, false);
+                      return 1;
+                  }
+                  return openKitMenu(c, me, target);
+              }
+
+              static void sendRequest(ServerPlayer me, ServerPlayer target, String mode, String kit, boolean custom) {
                   Request r = new Request();
                   r.from = me.getUUID();
-                  r.mode = m;
+                  r.mode = mode;
+                  r.kit = kit;
+                  r.custom = custom;
                   r.expires = tickCount + cfg.requestSeconds * 20L;
                   requests.put(target.getUUID(), r);
-                  msg(target, "§6" + me.getName().getString() + " §fchallenged you to §6" + modes.get(m).displayName
-                      + "§f! §a/duel accept §for §c/duel decline");
-                  return ok(c, "§aChallenge sent to " + target.getName().getString() + " (" + modes.get(m).displayName + ").");
+                  String what = modes.get(mode).displayName + (kit != null ? " §7(kit: §f" + kit + "§7)" : "");
+                  msg(target, "§6" + me.getName().getString() + " §fchallenged you to §6" + what + "§f! §a/duel accept §for §c/duel decline");
+                  msg(me, "§aChallenge sent to " + target.getName().getString() + ": §f" + what);
+              }
+
+              // ---------- the kit menu (chest GUI) ----------
+              /** A chest whose items can't be taken: clicking one calls onPick instead. */
+              static class KitContainer extends SimpleContainer {
+                  final Consumer<Integer> onPick;
+                  boolean locked;
+
+                  KitContainer(int size, Consumer<Integer> onPick) {
+                      super(size);
+                      this.onPick = onPick;
+                  }
+
+                  @Override public ItemStack removeItem(int slot, int amount) {
+                      if (!locked) return super.removeItem(slot, amount);
+                      onPick.accept(slot);
+                      return ItemStack.EMPTY;
+                  }
+
+                  @Override public ItemStack removeItemNoUpdate(int slot) { return locked ? ItemStack.EMPTY : super.removeItemNoUpdate(slot); }
+
+                  @Override public void setItem(int slot, ItemStack stack) { if (!locked) super.setItem(slot, stack); }
+
+                  @Override public ItemStack getItem(int slot) {
+                      ItemStack st = super.getItem(slot);
+                      return locked ? st.copy() : st;
+                  }
+              }
+
+              static class KitMenu extends ChestMenu {
+                  KitMenu(MenuType<?> type, int id, Inventory inv, Container box, int rows) { super(type, id, inv, box, rows); }
+
+                  @Override public ItemStack quickMoveStack(Player player, int index) { return ItemStack.EMPTY; } // no shift-click copying
+              }
+
+              static Choice choice(String mode, String kit, boolean custom) {
+                  Choice ch = new Choice();
+                  ch.mode = mode;
+                  ch.kit = kit;
+                  ch.custom = custom;
+                  return ch;
+              }
+
+              static ItemStack iconFor(ServerPlayer me, Choice ch) {
+                  Kit k = ch.custom ? playerKits(me.getUUID()).get(ch.kit) : kits.get(ch.kit);
+                  ItemStack st = ItemStack.EMPTY;
+                  if (k != null && !k.items.isEmpty()) {
+                      JsonElement e = k.items.get("0");
+                      if (e == null) e = k.items.values().iterator().next();
+                      st = ItemStack.CODEC.parse(ops(), e).result().orElse(ItemStack.EMPTY);
+                  }
+                  if (st.isEmpty()) st = new ItemStack(Items.PAPER);
+                  st = st.copy();
+                  st.setCount(1);
+                  String label = ch.custom
+                      ? "§6" + modes.get(ch.mode).displayName + " §7- §fyour kit: " + ch.kit
+                      : "§e" + modes.get(ch.mode).displayName + " §7- §f" + ch.kit;
+                  st.set(DataComponents.CUSTOM_NAME, Component.literal(label));
+                  return st;
+              }
+
+              static int openKitMenu(CommandContext<CommandSourceStack> c, ServerPlayer me, ServerPlayer target) {
+                  List<Choice> choices = new ArrayList<>();
+                  for (Map.Entry<String, Mode> e : modes.entrySet()) {
+                      Mode m = e.getValue();
+                      boolean hasArena = false;
+                      for (String an : m.arenas) {
+                          Arena ar = arenas.get(an);
+                          if (ar != null && ar.spawn1 != null && ar.spawn2 != null) hasArena = true;
+                      }
+                      if (!hasArena) continue;
+                      for (String kn : m.kits) if (kits.containsKey(kn)) choices.add(choice(e.getKey(), kn, false));
+                      if (m.allowCustomKits)
+                          for (String cn : playerKits(me.getUUID()).keySet()) choices.add(choice(e.getKey(), cn, true));
+                  }
+                  if (choices.isEmpty()) return fail(c, "No kits are set up with an arena yet.");
+                  final List<Choice> list = choices.size() > 54 ? new ArrayList<>(choices.subList(0, 54)) : choices;
+                  final int rows = Math.min(6, (list.size() + 8) / 9);
+                  final boolean[] done = { false };
+                  final UUID meId = me.getUUID(), targetId = target.getUUID();
+                  KitContainer box = new KitContainer(rows * 9, slot -> {
+                      if (done[0] || slot < 0 || slot >= list.size()) return;
+                      done[0] = true;
+                      Choice ch = list.get(slot);
+                      tasks.add(() -> finishPick(meId, targetId, ch)); // handled next tick, outside the click
+                  });
+                  for (int i = 0; i < list.size(); i++) box.setItem(i, iconFor(me, list.get(i)));
+                  box.locked = true;
+                  MenuType<?> type = switch (rows) {
+                      case 1 -> MenuType.GENERIC_9x1;
+                      case 2 -> MenuType.GENERIC_9x2;
+                      case 3 -> MenuType.GENERIC_9x3;
+                      case 4 -> MenuType.GENERIC_9x4;
+                      case 5 -> MenuType.GENERIC_9x5;
+                      default -> MenuType.GENERIC_9x6;
+                  };
+                  me.openMenu(new SimpleMenuProvider((id, inv, pl) -> new KitMenu(type, id, inv, box, rows), Component.literal("Pick a kit to duel with")));
+                  return 1;
+              }
+
+              static void finishPick(UUID meId, UUID targetId, Choice ch) {
+                  ServerPlayer me = player(meId), target = player(targetId);
+                  if (me == null) return;
+                  me.closeContainer();
+                  if (target == null) { msg(me, "§cThat player went offline."); return; }
+                  String err = duelCheck(me, target);
+                  if (err != null) { msg(me, "§c" + err); return; }
+                  if (!modes.containsKey(ch.mode) || freeArena(ch.mode) == null) {
+                      msg(me, "§cNo free arena for that gamemode right now.");
+                      return;
+                  }
+                  sendRequest(me, target, ch.mode, ch.kit, ch.custom);
               }
 
               static int duelAccept(CommandContext<CommandSourceStack> c) throws CommandSyntaxException {
@@ -1231,9 +1411,10 @@ jobs:
                   ServerPlayer from = player(r.from);
                   if (from == null) return fail(c, "That player went offline.");
                   if (duelOf(me.getUUID()) != null || duelOf(from.getUUID()) != null) return fail(c, "One of you is already in a duel.");
+                  if (!modes.containsKey(r.mode)) return fail(c, "That gamemode no longer exists.");
                   String arena = freeArena(r.mode);
                   if (arena == null) return fail(c, "No free arena right now, try again in a moment.");
-                  startDuel(from, me, r.mode, arena);
+                  startDuel(from, me, r.mode, arena, r);
                   return 1;
               }
 
@@ -1254,7 +1435,7 @@ jobs:
                   return 1;
               }
 
-              static void startDuel(ServerPlayer a, ServerPlayer b, String modeName, String arenaName) {
+              static void startDuel(ServerPlayer a, ServerPlayer b, String modeName, String arenaName, Request req) {
                   Mode m = modes.get(modeName);
                   Arena ar = arenas.get(arenaName);
                   Duel d = new Duel();
@@ -1265,7 +1446,16 @@ jobs:
                   d.countdown = cfg.countdownSeconds * 20;
                   d.active = d.countdown <= 0;
 
-                  Kit ka = kitFor(a, m), kb = kitFor(b, m);
+                  Kit ka = null, kb = null;
+                  if (req != null && req.kit != null) { // the kit picked in the /duel menu: both players fight with it
+                      if (req.custom) {
+                          ka = kb = playerKits(req.from).get(req.kit);
+                      } else if (kits.get(req.kit) != null) {
+                          ka = withLayout(a, kits.get(req.kit));
+                          kb = withLayout(b, kits.get(req.kit));
+                      }
+                  }
+                  if (ka == null || kb == null) { ka = kitFor(a, m); kb = kitFor(b, m); }
                   boolean bothBuild = ka != null && kb != null && ka.build && kb.build;
                   boolean anyBuild = (ka != null && ka.build) || (kb != null && kb.build);
                   String note = "";
@@ -1291,6 +1481,7 @@ jobs:
                       if (chosen[i] != null) applyKit(ps[i], chosen[i]);
                       msg(ps[i], "§6Duel: §f" + d.nameA + " §6vs §f" + d.nameB + " §7(" + m.displayName + (m.ranked ? ", ranked" : "") + ")");
                       msg(ps[i], blocks);
+                      msg(ps[i], "§7Your kit: §f" + (chosen[i] != null ? chosen[i].name : "none"));
                   }
                   tp(a, ar.spawn1);
                   tp(b, ar.spawn2);
@@ -1381,19 +1572,6 @@ jobs:
                   restoreBlocks(d);
               }
 
-              /** Totems of Undying don't work in duels: they get removed the moment a duelist holds one. */
-              static void stripTotems(ServerPlayer p) {
-                  Inventory inv = p.getInventory();
-                  boolean removed = false;
-                  for (int i = 0; i < inv.getContainerSize(); i++) {
-                      if (inv.getItem(i).is(Items.TOTEM_OF_UNDYING)) {
-                          inv.setItem(i, ItemStack.EMPTY);
-                          removed = true;
-                      }
-                  }
-                  if (removed) msg(p, "§cTotems are disabled in duels.");
-              }
-
               static void resetPlayer(ServerPlayer p) {
                   p.setGameMode(GameType.SURVIVAL);
                   p.getInventory().clearContent();
@@ -1409,6 +1587,13 @@ jobs:
 
               static void tick(MinecraftServer s) {
                   tickCount++;
+                  if (!tasks.isEmpty()) {
+                      List<Runnable> run = new ArrayList<>(tasks);
+                      tasks.clear();
+                      for (Runnable r : run) {
+                          try { r.run(); } catch (Exception e) { LOG.warn("task failed", e); }
+                      }
+                  }
                   requests.values().removeIf(r -> r.expires < tickCount);
                   for (Map.Entry<UUID, Spec> e : new ArrayList<>(spectators.entrySet())) {
                       ServerPlayer sp = player(e.getKey());
@@ -1416,6 +1601,7 @@ jobs:
                       if (sp != null && ar != null && ar.hasBounds()) clamp(sp, ar);
                   }
                   for (Duel d : new ArrayList<>(duels)) {
+                      if (d.pendingWinner != null) { endDuel(d, d.pendingWinner, d.pendingWhy, null); continue; }
                       ServerPlayer pa = player(d.a), pb = player(d.b);
                       if (pa == null || pb == null) { // safety net, normally handled by onLeave
                           endDuel(d, pa == null ? d.b : d.a, "forfeit", pa == null ? d.a : d.b);
@@ -1435,8 +1621,6 @@ jobs:
                       }
                       Arena bounds = arenas.get(d.arena);
                       if (bounds != null && bounds.hasBounds()) { clamp(pa, bounds); clamp(pb, bounds); }
-                      stripTotems(pa);
-                      stripTotems(pb);
                       Mode m = modes.get(d.mode);
                       if (m != null && !m.hunger) {
                           int food = m.naturalRegen ? 20 : 17; // 17 = no natural regen, no starving
@@ -1465,9 +1649,18 @@ jobs:
                   endDuel(d, u.equals(d.a) ? d.b : d.a, "forfeit", u);
               }
 
+              static void sendToLobby(ServerPlayer p) {
+                  if (!cfg.teleportOnJoin || cfg.lobby == null) return;
+                  UUID id = p.getUUID();
+                  tasks.add(() -> {
+                      ServerPlayer pl = player(id);
+                      if (pl != null && duelOf(id) == null) tp(pl, cfg.lobby);
+                  });
+              }
+
               static void onJoin(ServerPlayer p) {
                   Pos origin = cleanup.remove(p.getUUID().toString());
-                  if (origin == null) return;
+                  if (origin == null) { sendToLobby(p); return; }
                   write(F_CLEANUP, cleanup);
                   if (origin.spectatorOnly) {
                       p.setGameMode(GameType.SURVIVAL);
