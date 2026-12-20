@@ -128,7 +128,8 @@ jobs:
            * Covers: server kits + presets, custom kits (max 3, item whitelist), gamemodes, arenas, duels
            * (accept/decline/countdown), ELO (starts at 0), 15 tiers (LT/MT/HT 5..1, MT = exactly one ELO),
            * overall tier, admin tier tools with audit log, forfeit-on-logout (combat tag).
-           * Also: players can rearrange a server kit's layout (/kit editlayout, savelayout) and matches load it their way,
+           * Also: owner-set protected walls (/arena wall ...), no totems in duels, nobody takes damage outside duels,
+           * players can rearrange a server kit's layout (/kit editlayout, savelayout) and matches load it their way,
            * nobody can break/place blocks unless the kit allows it (owners can build outside duels),
            * arenas have boundaries nobody can leave, /spectate (confined to the boundary), and arenas with
            * building kits are restored after the duel. NOT in this file yet: chest GUI for kit selection.
@@ -159,11 +160,13 @@ jobs:
           import net.minecraft.commands.CommandSourceStack;
           import net.minecraft.commands.Commands;
           import net.minecraft.commands.arguments.EntityArgument;
+          import net.minecraft.commands.arguments.coordinates.BlockPosArgument;
           import net.minecraft.core.registries.BuiltInRegistries;
           import net.minecraft.network.chat.Component;
           import net.minecraft.resources.RegistryOps;
           import net.minecraft.server.MinecraftServer;
           import net.minecraft.server.level.ServerPlayer;
+          import net.minecraft.world.damagesource.DamageTypes;
           import net.minecraft.world.entity.Entity;
           import net.minecraft.world.entity.player.Inventory;
           import net.minecraft.world.item.ItemStack;
@@ -176,6 +179,7 @@ jobs:
           import net.minecraft.world.item.BlockItem;
           import net.minecraft.world.item.BucketItem;
           import net.minecraft.world.item.Item;
+          import net.minecraft.world.item.Items;
           import net.minecraft.world.level.GameType;
           import net.minecraft.world.level.block.state.BlockState;
           import net.minecraft.world.phys.AABB;
@@ -226,6 +230,7 @@ jobs:
               static final List<Duel> duels = new ArrayList<>();
               static final Map<UUID, Request> requests = new HashMap<>(); // key = the player being challenged
               static final Map<UUID, Spec> spectators = new HashMap<>();
+              static final Map<UUID, int[][]> wallSel = new HashMap<>(); // owner's current wall selection (2 corners)
               static long tickCount = 0;
 
               // =====================================================================
@@ -259,6 +264,7 @@ jobs:
               static class Arena {
                   Pos spawn1, spawn2;
                   int[] pos1, pos2; // opposite corners of the boundary box (block coordinates)
+                  List<int[]> walls = new ArrayList<>(); // protected boxes {minX,minY,minZ,maxX,maxY,maxZ}: never breakable
 
                   boolean hasBounds() { return pos1 != null && pos2 != null; }
                   int minX() { return Math.min(pos1[0], pos2[0]); }
@@ -382,6 +388,8 @@ jobs:
                   ServerLivingEntityEvents.ALLOW_DAMAGE.register((entity, source, amount) -> {
                       if (!(entity instanceof ServerPlayer victim)) return true;
                       Duel vd = duelOf(victim.getUUID());
+                      // Outside a duel (lobby, spawn, after a fight, spectating) nothing can hurt you, except falling out of the world and /kill.
+                      if (vd == null) return source.is(DamageTypes.FELL_OUT_OF_WORLD) || source.is(DamageTypes.GENERIC_KILL);
                       Entity attacker = source.getEntity();
                       if (attacker instanceof ServerPlayer atk) {
                           Duel ad = duelOf(atk.getUUID());
@@ -406,12 +414,22 @@ jobs:
                   });
 
                   // No breaking or placing blocks, unless you're in a duel whose kits allow building (or you're an owner outside duels).
-                  PlayerBlockBreakEvents.BEFORE.register((world, player, pos, state, blockEntity) ->
-                      !(player instanceof ServerPlayer sp) || canBuild(sp));
+                  PlayerBlockBreakEvents.BEFORE.register((world, player, pos, state, blockEntity) -> {
+                      if (!(player instanceof ServerPlayer sp)) return true;
+                      if (!canBuild(sp)) return false;
+                      if (inWall(sp, pos)) {
+                          sp.displayClientMessage(Component.literal("§cThat wall is protected."), true);
+                          return false;
+                      }
+                      return true;
+                  });
                   UseBlockCallback.EVENT.register((player, world, hand, hit) -> {
                       if (player instanceof ServerPlayer sp) {
                           Item held = sp.getItemInHand(hand).getItem();
-                          if ((held instanceof BlockItem || held instanceof BucketItem) && !canBuild(sp)) return InteractionResult.FAIL;
+                          if (held instanceof BlockItem || held instanceof BucketItem) {
+                              if (!canBuild(sp)) return InteractionResult.FAIL;
+                              if (inWall(sp, hit.getBlockPos().relative(hit.getDirection()))) return InteractionResult.FAIL;
+                          }
                       }
                       return InteractionResult.PASS;
                   });
@@ -762,6 +780,13 @@ jobs:
                       .then(lit("create").then(word("name").executes(PvpMod::arenaCreate)))
                       .then(lit("pos1").then(word("name").executes(c -> arenaPos(c, 1))))
                       .then(lit("pos2").then(word("name").executes(c -> arenaPos(c, 2))))
+                      .then(lit("wall")
+                          .then(lit("pos1").executes(c -> wallPos(c, 1, false))
+                              .then(Commands.argument("pos", BlockPosArgument.blockPos()).executes(c -> wallPos(c, 1, true))))
+                          .then(lit("pos2").executes(c -> wallPos(c, 2, false))
+                              .then(Commands.argument("pos", BlockPosArgument.blockPos()).executes(c -> wallPos(c, 2, true))))
+                          .then(lit("add").then(word("name").executes(PvpMod::wallAdd)))
+                          .then(lit("clear").then(word("name").executes(PvpMod::wallClear))))
                       .then(lit("setspawn").then(word("name").then(
                           Commands.argument("n", IntegerArgumentType.integer(1, 2)).executes(PvpMod::arenaSetSpawn))))
                       .then(lit("delete").then(word("name").executes(PvpMod::arenaDelete))));
@@ -974,7 +999,8 @@ jobs:
               static int arenaList(CommandContext<CommandSourceStack> c) {
                   StringBuilder sb = new StringBuilder("§6Arenas:");
                   for (Map.Entry<String, Arena> e : arenas.entrySet())
-                      sb.append("\n §f").append(e.getKey()).append(e.getValue().hasBounds() ? " §7(boundary set)" : " §c(NO boundary)");
+                      sb.append("\n §f").append(e.getKey()).append(e.getValue().hasBounds() ? " §7(boundary set" : " §c(NO boundary")
+                        .append(", ").append(e.getValue().walls.size()).append(" walls)");
                   return ok(c, sb.toString());
               }
 
@@ -1016,6 +1042,49 @@ jobs:
                   if (arenas.remove(arg(c, "name")) == null) return fail(c, "No such arena.");
                   write(F_ARENAS, arenas);
                   return ok(c, "§aDeleted.");
+              }
+
+              // ---------- walls ----------
+              static int wallPos(CommandContext<CommandSourceStack> c, int which, boolean coords) throws CommandSyntaxException {
+                  ServerPlayer p = c.getSource().getPlayerOrException();
+                  BlockPos bp = coords ? BlockPosArgument.getBlockPos(c, "pos") : p.blockPosition().below(); // default: the block you stand ON
+                  int[][] sel = wallSel.computeIfAbsent(p.getUUID(), k -> new int[2][]);
+                  sel[which - 1] = new int[] { bp.getX(), bp.getY(), bp.getZ() };
+                  return ok(c, "§aWall corner " + which + " = " + bp.getX() + " " + bp.getY() + " " + bp.getZ()
+                      + (sel[0] != null && sel[1] != null ? "§7. Now run /arena wall add <arena>" : ""));
+              }
+
+              static int wallAdd(CommandContext<CommandSourceStack> c) throws CommandSyntaxException {
+                  ServerPlayer p = c.getSource().getPlayerOrException();
+                  Arena a = arenas.get(arg(c, "name"));
+                  if (a == null) return fail(c, "No such arena.");
+                  int[][] sel = wallSel.get(p.getUUID());
+                  if (sel == null || sel[0] == null || sel[1] == null) return fail(c, "Set both corners first: /arena wall pos1 and /arena wall pos2");
+                  a.walls.add(new int[] {
+                      Math.min(sel[0][0], sel[1][0]), Math.min(sel[0][1], sel[1][1]), Math.min(sel[0][2], sel[1][2]),
+                      Math.max(sel[0][0], sel[1][0]), Math.max(sel[0][1], sel[1][1]), Math.max(sel[0][2], sel[1][2]) });
+                  write(F_ARENAS, arenas);
+                  return ok(c, "§aWall added to §f" + arg(c, "name") + "§a (" + a.walls.size() + " total). Nobody can break or build in it during duels.");
+              }
+
+              static int wallClear(CommandContext<CommandSourceStack> c) {
+                  Arena a = arenas.get(arg(c, "name"));
+                  if (a == null) return fail(c, "No such arena.");
+                  a.walls.clear();
+                  write(F_ARENAS, arenas);
+                  return ok(c, "§aRemoved all walls from that arena.");
+              }
+
+              /** Is this block inside a protected wall of the arena the player is dueling in? */
+              static boolean inWall(ServerPlayer p, BlockPos pos) {
+                  Duel d = duelOf(p.getUUID());
+                  if (d == null) return false;
+                  Arena ar = arenas.get(d.arena);
+                  if (ar == null) return false;
+                  for (int[] w : ar.walls)
+                      if (pos.getX() >= w[0] && pos.getX() <= w[3] && pos.getY() >= w[1] && pos.getY() <= w[4]
+                          && pos.getZ() >= w[2] && pos.getZ() <= w[5]) return true;
+                  return false;
               }
 
               // ---------- /pvp ----------
@@ -1312,6 +1381,19 @@ jobs:
                   restoreBlocks(d);
               }
 
+              /** Totems of Undying don't work in duels: they get removed the moment a duelist holds one. */
+              static void stripTotems(ServerPlayer p) {
+                  Inventory inv = p.getInventory();
+                  boolean removed = false;
+                  for (int i = 0; i < inv.getContainerSize(); i++) {
+                      if (inv.getItem(i).is(Items.TOTEM_OF_UNDYING)) {
+                          inv.setItem(i, ItemStack.EMPTY);
+                          removed = true;
+                      }
+                  }
+                  if (removed) msg(p, "§cTotems are disabled in duels.");
+              }
+
               static void resetPlayer(ServerPlayer p) {
                   p.setGameMode(GameType.SURVIVAL);
                   p.getInventory().clearContent();
@@ -1353,6 +1435,8 @@ jobs:
                       }
                       Arena bounds = arenas.get(d.arena);
                       if (bounds != null && bounds.hasBounds()) { clamp(pa, bounds); clamp(pb, bounds); }
+                      stripTotems(pa);
+                      stripTotems(pb);
                       Mode m = modes.get(d.mode);
                       if (m != null && !m.hunger) {
                           int food = m.naturalRegen ? 20 : 17; // 17 = no natural regen, no starving
