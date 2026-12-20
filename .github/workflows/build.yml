@@ -128,7 +128,7 @@ jobs:
            * Covers: server kits + presets, custom kits (max 3, item whitelist), gamemodes, arenas, duels
            * (accept/decline/countdown), ELO (starts at 0), 15 tiers (LT/MT/HT 5..1, MT = exactly one ELO),
            * overall tier, admin tier tools with audit log, forfeit-on-logout (combat tag).
-           * /duel <player> opens a chest menu to pick the kit; everyone who joins is sent to the lobby.
+           * Kits can auto-pot (/kit setautopot). /duel <player> opens a chest menu to pick the kit; everyone who joins is sent to the lobby.
            * Also: owner-set protected walls (/arena wall ...), nobody takes damage outside duels,
            * players can rearrange a server kit's layout (/kit editlayout, savelayout) and matches load it their way,
            * nobody can break/place blocks unless the kit allows it (owners can build outside duels),
@@ -242,6 +242,8 @@ jobs:
               static final Map<UUID, Request> requests = new HashMap<>(); // key = the player being challenged
               static final Map<UUID, Spec> spectators = new HashMap<>();
               static final Map<UUID, int[][]> wallSel = new HashMap<>(); // owner's current wall selection (2 corners)
+              static final Map<UUID, Long> autoPotLast = new HashMap<>();
+              static final Map<UUID, Long> wallWarnLast = new HashMap<>();
               static final List<Runnable> tasks = new ArrayList<>(); // things to do on the next tick (menu picks, join teleports)
               static long tickCount = 0;
 
@@ -255,6 +257,9 @@ jobs:
                   int midWidth = 1;           // 1 = MT is exactly one ELO value
                   int countdownSeconds = 5;
                   int requestSeconds = 60;
+                  double autoPotBelow = 8.0;       // auto-pot kicks in at or below this health (8 = 4 hearts)
+                  double autoPotHeal = 8.0;        // how much one auto-pot heals (8 = 4 hearts, like Instant Health II)
+                  int autoPotCooldownTicks = 30;   // minimum time between auto-pots (20 ticks = 1 second)
                   boolean teleportOnJoin = true; // everyone who joins is sent to the lobby (needs /pvp setlobby)
                   int maxRegenVolume = 2_000_000; // biggest arena (in blocks) that can be restored after a building duel
                   List<String> allowedItems = new ArrayList<>(); // custom kits: empty list = everything allowed
@@ -304,6 +309,7 @@ jobs:
                   String name;
                   boolean custom;
                   boolean build; // true = players may break/place blocks with this kit
+                  boolean autopot; // true = auto-uses a healing potion from the inventory when low on health
                   String owner;
                   Map<String, JsonElement> items = new LinkedHashMap<>(); // slot -> item (as JSON)
               }
@@ -316,6 +322,7 @@ jobs:
                   Pos originA, originB;
                   UUID pendingWinner;   // set when someone 'dies'; the duel is really ended on the NEXT tick
                   String pendingWhy;
+                  boolean autoA, autoB; // does each player's kit auto-pot?
                   boolean build;
                   BlockState[] snapshot;
                   int sx, sy, sz, sw, sh, sl;
@@ -446,7 +453,11 @@ jobs:
                       if (!(player instanceof ServerPlayer sp)) return true;
                       if (!canBuild(sp)) return false;
                       if (inWall(sp, pos)) {
-                          sp.displayClientMessage(Component.literal("§cThat wall is protected."), true);
+                          Long last = wallWarnLast.get(sp.getUUID());
+                          if (last == null || tickCount - last > 40) { // at most one warning per 2 seconds
+                              msg(sp, "§cThat wall is protected.");
+                              wallWarnLast.put(sp.getUUID(), tickCount);
+                          }
                           return false;
                       }
                       return true;
@@ -715,6 +726,7 @@ jobs:
                   k.name = base.name;
                   k.custom = base.custom;
                   k.build = base.build;
+                  k.autopot = base.autopot;
                   k.items = lay;
                   return k;
               }
@@ -799,6 +811,8 @@ jobs:
                       .then(lit("savelayout").then(word("name").executes(PvpMod::kitSaveLayout)))
                       .then(lit("resetlayout").then(word("name").executes(PvpMod::kitResetLayout)))
                       .then(lit("remove").then(word("name").executes(PvpMod::kitRemove)))
+                      .then(lit("setautopot").requires(PvpMod::isOwner).then(word("name").then(
+                          Commands.argument("value", BoolArgumentType.bool()).executes(PvpMod::kitSetAutopot))))
                       .then(lit("setbuild").requires(PvpMod::isOwner).then(word("name").then(
                           Commands.argument("value", BoolArgumentType.bool()).executes(PvpMod::kitSetBuild))))
                       .then(lit("create").requires(PvpMod::isOwner).then(word("name").executes(PvpMod::kitCreate)))
@@ -966,7 +980,7 @@ jobs:
                   if (name == null) return fail(c, "Kit names: 1-16 letters, numbers, - or _.");
                   boolean existed = kits.containsKey(name);
                   Kit made = capture(p, name, false, new ArrayList<>());
-                  if (kits.containsKey(name)) made.build = kits.get(name).build; // editing a kit keeps its build setting
+                  if (kits.containsKey(name)) { made.build = kits.get(name).build; made.autopot = kits.get(name).autopot; } // editing a kit keeps its settings
                   kits.put(name, made);
                   write(F_KITS, kits);
                   return ok(c, "§a" + (existed ? "Updated" : "Created") + " server kit §f" + name + "§a from your inventory.");
@@ -978,6 +992,14 @@ jobs:
                   k.build = BoolArgumentType.getBool(c, "value");
                   write(F_KITS, kits);
                   return ok(c, "§aKit §f" + k.name + "§a: building " + (k.build ? "ON (both players' kits must allow it, arena needs a boundary)" : "OFF"));
+              }
+
+              static int kitSetAutopot(CommandContext<CommandSourceStack> c) {
+                  Kit k = kits.get(arg(c, "name"));
+                  if (k == null) return fail(c, "No such server kit.");
+                  k.autopot = BoolArgumentType.getBool(c, "value");
+                  write(F_KITS, kits);
+                  return ok(c, "§aKit §f" + k.name + "§a: auto-pot " + (k.autopot ? "ON (uses a healing potion from the inventory when health is low)" : "OFF"));
               }
 
               static int kitDelete(CommandContext<CommandSourceStack> c) {
@@ -1470,6 +1492,8 @@ jobs:
                   } else if (anyBuild) {
                       note = "both players' kits must allow building";
                   }
+                  d.autoA = ka != null && ka.autopot;
+                  d.autoB = kb != null && kb.autopot;
                   duels.add(d);
 
                   String blocks = d.build ? "§aBlocks: ON §7(the arena resets afterwards)"
@@ -1482,6 +1506,7 @@ jobs:
                       msg(ps[i], "§6Duel: §f" + d.nameA + " §6vs §f" + d.nameB + " §7(" + m.displayName + (m.ranked ? ", ranked" : "") + ")");
                       msg(ps[i], blocks);
                       msg(ps[i], "§7Your kit: §f" + (chosen[i] != null ? chosen[i].name : "none"));
+                      if (chosen[i] != null && chosen[i].autopot) msg(ps[i], "§7Auto-pot: §aON §7(drinks a healing potion for you when you're low)");
                   }
                   tp(a, ar.spawn1);
                   tp(b, ar.spawn2);
@@ -1572,6 +1597,32 @@ jobs:
                   restoreBlocks(d);
               }
 
+              static boolean isHealingPotion(ItemStack st) {
+                  if (st.isEmpty()) return false;
+                  String id = BuiltInRegistries.ITEM.getKey(st.getItem()).toString();
+                  if (!id.equals("minecraft:splash_potion") && !id.equals("minecraft:potion") && !id.equals("minecraft:lingering_potion")) return false;
+                  return ItemStack.CODEC.encodeStart(ops(), st).result().map(Object::toString).orElse("").contains("healing");
+              }
+
+              /** Kits with auto-pot: when health is low, one healing potion is used up and the player is healed. */
+              static void autoPot(ServerPlayer p, Duel d, boolean enabled) {
+                  if (!enabled || !d.active || d.pendingWinner != null) return;
+                  if (p.getHealth() > cfg.autoPotBelow) return;
+                  Long last = autoPotLast.get(p.getUUID());
+                  if (last != null && tickCount - last < cfg.autoPotCooldownTicks) return;
+                  Inventory inv = p.getInventory();
+                  for (int i = 0; i < inv.getContainerSize(); i++) {
+                      ItemStack st = inv.getItem(i);
+                      if (!isHealingPotion(st)) continue;
+                      st.shrink(1);
+                      if (st.isEmpty()) inv.setItem(i, ItemStack.EMPTY);
+                      p.heal((float) cfg.autoPotHeal);
+                      autoPotLast.put(p.getUUID(), tickCount);
+                      msg(p, "§aAuto-pot!");
+                      return;
+                  }
+              }
+
               static void resetPlayer(ServerPlayer p) {
                   p.setGameMode(GameType.SURVIVAL);
                   p.getInventory().clearContent();
@@ -1621,6 +1672,8 @@ jobs:
                       }
                       Arena bounds = arenas.get(d.arena);
                       if (bounds != null && bounds.hasBounds()) { clamp(pa, bounds); clamp(pb, bounds); }
+                      autoPot(pa, d, d.autoA);
+                      autoPot(pb, d, d.autoB);
                       Mode m = modes.get(d.mode);
                       if (m != null && !m.hunger) {
                           int food = m.naturalRegen ? 20 : 17; // 17 = no natural regen, no starving
